@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0] - Unreleased
+
+### Added
+
+- Smart Search prioritizes likely declarations and diagnostics in large
+  ripgrep, grep and ag results, retaining their original locations.
+- Smart Logs groups repeated incidents by service, status and message.
+  Supported Cloud Logging and Cloud Run reads retain trace identifiers,
+  counts and observed time ranges.
+- Context Recall saves a masked local preview and full capture on request.
+  Use `compress --remember`, `show ID` with file or line filters, and
+  `recall clear`. Automatic wrapper capture is disabled by default.
+- `outline` lists Python imports, signatures and source ranges without
+  executing code. Request a symbol or inclusive line range for a closer look.
+- Delta compares supported Jest, Vitest, ESLint, TypeScript, Terraform,
+  OpenTofu and Git output alongside pytest and Ruff.
+- Repeat `compress --preserve TEXT` to enforce literal preservation checks
+  on stdin. A failed check leaves the output and redactions intact.
+
+### Changed
+
+- Search and incident summaries can opt out of generic truncation when they
+  miss a size threshold. Masking handles colored output, signed Git lines
+  and both sides of quoted Terraform credential changes.
+
 ## [3.0.1] - 2026-11-05
 
 ### Fixed
