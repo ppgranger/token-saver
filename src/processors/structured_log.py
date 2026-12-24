@@ -100,6 +100,36 @@ _TEXT_TIME = re.compile(
 )
 
 
+def is_incident_line(line: str) -> bool:
+    """Recognize plain incidents consistently during grouping and sampling.
+
+    Args:
+        line: A log message, formatted group or original diagnostic line.
+
+    Returns:
+        Whether it contains a failure, HTTP error or severe text marker.
+    """
+    return bool(
+        critical.is_critical(line)
+        or _HTTP_ERROR.search(line)
+        or _TEXT_ERROR.search(line)
+    )
+
+
+def needs_full_context(output: str) -> bool:
+    """Keep multiline tracebacks and YAML intact across grouping and budgets.
+
+    Args:
+        output: Masked text that might include a multi-line incident.
+
+    Returns:
+        Whether sampling could separate related frames, values or fields.
+    """
+    return output.lstrip().startswith("---") or (
+        "Traceback (most recent call last):" in output
+    )
+
+
 def _period(times: list[str]) -> str:
     """Compare like timestamps, retaining unknown or mixed formats verbatim."""
     if len(times) == 1:
@@ -364,9 +394,7 @@ def _parse(output: str) -> tuple[list[tuple[dict, str]], list[str]]:
         if (
             brace
             and len(prefix.split()) <= 2
-            and not critical.is_critical(prefix)
-            and not _HTTP_ERROR.search(prefix)
-            and not _TEXT_ERROR.search(prefix)
+            and not is_incident_line(prefix)
             and not _TEXT_TRACE.search(prefix)
         ):
             entry = _decode(brace + remainder)
@@ -386,9 +414,7 @@ def _parse(output: str) -> tuple[list[tuple[dict, str]], list[str]]:
 
 def _summarize(output: str, fallback: Callable[[str], str] | None) -> str:
     """Group recognized incidents and keep unknown mixed output verbatim."""
-    # YAML separates related fields across lines. An ordinary head/tail
-    # sample cannot safely retain every field belonging to a given request.
-    if output.lstrip().startswith("---"):
+    if needs_full_context(output):
         return output
     records, plain = _parse(output)
     counts: collections.Counter[str] = collections.Counter()
@@ -409,7 +435,9 @@ def _summarize(output: str, fallback: Callable[[str], str] | None) -> str:
         fallback is not None
         and not groups
         and not any(
-            _HTTP_ERROR.search(line) or _TEXT_TRACE.search(line)
+            _HTTP_ERROR.search(line)
+            or _TEXT_ERROR.search(line)
+            or _TEXT_TRACE.search(line)
             for line in plain
         )
     ):
@@ -420,11 +448,7 @@ def _summarize(output: str, fallback: Callable[[str], str] | None) -> str:
         for line in plain:
             stamp = _TEXT_TIME.match(line)
             body = line[stamp.end() :] if stamp else line
-            if (
-                critical.is_critical(body)
-                or _HTTP_ERROR.search(body)
-                or _TEXT_ERROR.search(body)
-            ):
+            if is_incident_line(body):
                 signature = _TEXT_TRACE.sub("", body).strip()
                 groups[signature].add(
                     stamp[1] if stamp else "",

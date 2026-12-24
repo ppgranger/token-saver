@@ -57,3 +57,7 @@ Ordinary JSON events may become level counts. For plain logs without recognized
 incidents or trace tags, the default sample keeps 5 initial and 10 final lines
 (`kubectl_keep_head` and `kubectl_keep_tail`) plus error context. A capture
 that cannot be shortened safely may remain intact after masking.
+
+A recognized Python traceback keeps the masked stream intact, including
+timestamped frames and source lines. Small `--budget` values can be exceeded
+to keep this evidence or an incident group. Check `budget_exceeded` in JSON.

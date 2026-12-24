@@ -18,13 +18,13 @@ import itertools
 import re
 
 from src import patches
-from src.processors import critical
+from src.processors import structured_log
 
 _PROTECTED = re.compile(
     r"(?:\b(?:HTTP(?:/\S+)?|status(?:Code)?|status_code)[\s\"':=]+[45]\d\d\b"
     r"|\b(?:trace(?:_?id)?|span_?id|request_?id)[\s\"':=]+"
     r"|^\s*(?:NEW|CHANGED|FAILED|FAIL|FATAL|Traceback|File \")"
-    r"|^\s*(?:\d+x\s+)?\[(?:error|critical|fatal)\])",
+    r"|^\s*\d+x\s+|^\s*\[(?:error|critical|fatal)\])",
     re.IGNORECASE,
 )
 _DECLARATION = re.compile(
@@ -35,7 +35,9 @@ _DECLARATION = re.compile(
 
 def important(line: str) -> bool:
     """Identify diagnostics that must survive adaptive sampling and repeats."""
-    return critical.is_critical(line) or bool(_PROTECTED.search(line))
+    return structured_log.is_incident_line(line) or bool(
+        _PROTECTED.search(line)
+    )
 
 
 def _manifest(text: str, required: tuple[str, ...]) -> str | None:
@@ -78,18 +80,22 @@ def preview(
         The caller must report any overrun and undo a storage-dependent
         reduction if saving fails.
     """
-    if failed:
+    if failed or structured_log.needs_full_context(ordinary):
         return ordinary
     numerator, denominator = ratio.as_integer_ratio()
     capacity = tokens * numerator // denominator
     manifest = _manifest(capture, required)
-    text = ordinary
     if (
         manifest
-        and len(manifest) < len(text)
+        and len(manifest) < len(ordinary)
         and all(t not in ordinary or t in manifest for t in required)
     ):
-        text = manifest
+        # A diagnostic under the wrong file header is worse than an overrun.
+        # The manifest already omits unprotected hunk bodies.
+        return manifest
+    text = ordinary
+    if text.startswith("diff --git ") or "\ndiff --git " in text:
+        return text
     if len(text) <= capacity:
         return text
     lines = patches.physical_lines(text)

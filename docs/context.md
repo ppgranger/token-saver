@@ -92,8 +92,9 @@ incomplete patches, inspect the saved text with `--full` instead.
 
 `--budget` selects whole lines within a soft token estimate. It prioritizes
 recognized diagnostics and requested literals. Use `--exit-code` when known.
-Nonzero statuses skip additional sampling. If evidence exceeds the target,
-text mode warns on stderr and JSON reports `budget_exceeded`. A failed save
+Nonzero statuses skip additional sampling. File headers stay with their
+evidence. On an overrun, text mode warns on stderr and JSON reports
+`budget_exceeded`. A failed save
 restores the ordinary compressed result. Without storage the budget can still
 sample ordinary output, with no follow-up ID. Use `--max-tokens` for a
 [quality check](quality-gates.md) on the final result.
@@ -112,7 +113,9 @@ token-saver show CODE_ID --symbol Client.login
 ```
 
 `changes` matches observed stack and compiler locations to added lines.
-It reports up to 100 matches, including recognizable test names and Git
+For absolute frames, a unique suffix must include a directory. A match by
+suffix carries a warning because another checkout could share the path.
+The report lists up to 100 matches, including recognizable test names and Git
 blob IDs when available. A single supported `git show` capture can also
 supply a commit ID. A match suggests where to investigate. It cannot
 establish why a test failed.

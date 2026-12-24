@@ -166,8 +166,11 @@ def test_git_show_matches_pytest_frames_without_echoing_private_metadata():
     patch = _remember(
         "compress", "git show", "--budget", "100", capture=capture
     )
-    assert recall.read(patch, filename="pkg/client.py") == _CLIENT
-    assert recall.read(patch, filename="pkg/client.py", lines=(3, 3)) == (
+    # Read through the same text-mode pipes that sent the capture. Windows
+    # translates LF to CRLF on input and back to LF on output.
+    select = ("show", patch, "--file", "pkg/client.py")
+    assert _run(*select).stdout == _CLIENT
+    assert _run(*select, "--lines", "3:3").stdout == (
         "+        return validate()\n"
     )
     assert f"Git commit {commit}" in recall.read(patch)
@@ -301,6 +304,27 @@ def test_ambiguous_absolute_suffix_cannot_attribute_diagnostic_to_wrong_file():
     report = changes.explain(patch, diagnostics)
     assert "No diagnostic locations matched" in report
     assert "ValueError" not in report
+
+
+def test_absolute_vendor_frame_cannot_match_by_basename_alone():
+    patch = _save(_NEW.replace("pkg/check.py", "check.py"))
+    frame = _save('File "/opt/vendor/check.py", line 2, in call\n')
+    assert "No diagnostic locations matched" in changes.explain(patch, frame)
+
+
+@pytest.mark.parametrize(
+    ("name", "frame"),
+    [
+        ("mod.ts", "    at run (file:///workspace/pkg/mod.ts:2:5)"),
+        ("main.rs", "  --> /workspace/pkg/main.rs:2:12"),
+    ],
+)
+def test_compiler_and_module_frames_indicate_suffix_matching(name, frame):
+    patch = _save(_NEW.replace("pkg/check.py", f"pkg/{name}"))
+    report = changes.explain(patch, _save(frame))
+    assert f"pkg/{name}:2" in report
+    assert "matched by path suffix" in report
+    assert "/workspace" not in report
 
 
 def test_path_with_spaces_does_not_match_an_unrelated_basename():

@@ -30,7 +30,8 @@ _PYTEST_TITLE = re.compile(
 _TEST_FRAME = re.compile(r"[,:] in (test\w{0,99})")
 _LOCATION = re.compile(
     r'(?:File "(?P<python>[^"\r\n]+)", line (?P<line>\d{1,10})'
-    r"|(?:^[ \t]*(?:(?:at|\u276f|FAIL|FAILED)[ \t]+)?|\()"
+    r"|(?:^[ \t]*(?:(?:at|\u276f|-->|FAIL|FAILED)[ \t]+)?|\()"
+    r"(?:file://(?=/))?"
     r'(?![ \t])(?P<file>(?:[A-Za-z]:)?[^:\r\n()"]+\.[\w+-]+)'
     r"(?::|\()(?P<number>\d{1,10})(?=[:,)\s]|$))",
     re.MULTILINE,
@@ -139,7 +140,7 @@ def _correlate(
                 suffix = "/".join(parts[index:])
                 if suffix in changed:
                     candidates.append(suffix)
-            if len(candidates) != 1:
+            if len(candidates) != 1 or "/" not in candidates[0]:
                 continue
             target = candidates[0]
         if target not in changed or number not in changed[target]:
@@ -152,6 +153,8 @@ def _correlate(
         if prior is not None:
             prefix = "SEEN " if (path, number) in previous else "NEW "
         evidence = f"{prefix}{target}:{number}{symbol} | +{added[:240]}"
+        if target != path:
+            evidence += "\n  matched by path suffix, verify project"
         if test:
             evidence += f"\n  test {test}"
         # A file's index applies to all of its hunks, so show it only once.

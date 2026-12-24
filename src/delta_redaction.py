@@ -24,16 +24,26 @@ import re
 _MASK = "***"
 _COLOR = re.compile(r"\x1b\[[\d;]*m")
 _PYTHON_TYPE = (
-    r"(?:(?:typing\.)?Optional\[[ \t]*(?:str|bytes)[ \t]*\]|"
+    r"(?:(?:typing\.)?(?:Optional|Final|ClassVar)"
+    r"\[[ \t]*(?:str|bytes)[ \t]*\]|(?:typing\.)?Final|"
     r"(?:str|bytes)(?:[ \t]*\|[ \t]*None)?)"
+)
+# Only skip known types followed by an assignment. A free-form type pattern
+# could consume the actual value of a header or an unquoted YAML credential.
+_BINDING_TYPE = (
+    rf"(?:{_PYTHON_TYPE}|(?:typing\.)?(?:Final|ClassVar)"
+    rf"\[[ \t]*{_PYTHON_TYPE}[ \t]*\]"
+    r"|string(?:[ \t]*\|[ \t]*(?:null|undefined)){0,2}"
+    r"|String|&[ \t]*(?:'[A-Za-z_]\w{0,31}[ \t]+)?str)"
 )
 _ASSIGNMENT = re.compile(
     r"(?:(?<![\w.-])|(?<=^-))(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,127})"
     r"(?P<quote>\\?[\"'])?"
-    rf"(?:[ \t]*:[ \t]*{_PYTHON_TYPE}"
-    r"(?=[ \t]*=))?[ \t]*(?P<operator>[:=])(?![:=])[ \t]*",
+    rf"(?:(?:[ \t]*:[ \t]*{_BINDING_TYPE}|[ \t]+string)"
+    r"(?=[ \t]*=(?![:=])))?[ \t]*(?P<operator>:=|[:=])(?![:=])[ \t]*",
     re.MULTILINE,
 )
+_CAMEL_CASE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _SECRET_NAME = re.compile(
     r"(?:^|[_.-])(?:password|passwd|passphrase|token|api_?key|secret|"
     r"authorization|access_?key|private_?key|credentials?)(?:$|[_.-])",
@@ -61,6 +71,15 @@ _PRIVATE_KEY = re.compile(
 _NON_NEWLINE = re.compile(r"[^\r\n]+")
 _BARE_VALUE = re.compile(r"[^\s,;\]\[{}()\"']+")
 _SOURCE_PREFIX = re.compile(r"(?i:[bruf]{1,2})(?=[\"'])")
+_RUST_LITERAL = re.compile(r'b?r(#{1,255})"')
+# These forms contain a literal beyond the first bare word. Mask the rest
+# of the value instead of interpreting its type metadata or expression.
+_COMPLEX_ANNOTATION = re.compile(
+    r"[A-Za-z_][\w.]{0,95}\[[^\r\n=]{1,256}\][ \t]*=(?!=)"
+)
+_COMPLEX_VALUE = re.compile(
+    r"(?:process|import\.meta)\.env\.[\w$]{1,128}[ \t]*(?:\|\||\?\?)"
+)
 _ENV_ASSIGNMENT = re.compile(
     r"(?:[ \t]*[+~-])?[ \t]*(?:export[ \t]+)?"
     r"[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*"
@@ -69,7 +88,7 @@ _TRANSITION = re.compile(r"""["'][ \t]+->[ \t]+""")
 _HEREDOC = re.compile(
     r"(?:[^\r\n]*?->[ \t]+)?<<-?([A-Za-z_][\w-]*)[ \t]*(?=[\r\n]|\Z)"
 )
-_PARENTHESIS = re.compile(r"\([ \t\r\n]*")
+_PARENTHESIS = re.compile(r"(?:(?:String::from|\[\]byte)[ \t]*)?\([ \t\r\n]*")
 _ADJACENT = re.compile(r"[ \t]*(?:\+[ \t]*)?(?:\\\r?\n[ \t]*)?")
 _GROUPED = re.compile(r"[ \t\r\n]*(?:\+[ \t\r\n]*)?")
 _SOURCE_LOCATION = re.compile(r"[0-9]{1,10}:")
@@ -99,7 +118,8 @@ def _quoted_end(text: str, start: int, quote: str) -> int:
     lines and are masked through the end of the input when unterminated.
     """
     index = start
-    while index < len(text) and (len(quote) == 3 or text[index] not in "\r\n"):
+    multiline = len(quote) == 3 or quote == "`"
+    while index < len(text) and (multiline or text[index] not in "\r\n"):
         if text[index] == "\\":
             end = index + 1
             while end < len(text) and text[end] == "\\":
@@ -124,6 +144,11 @@ def _quoted_end(text: str, start: int, quote: str) -> int:
 
 def _value_span(text: str, start: int) -> tuple[int, int, int]:
     """Return content bounds and quote width, zero for an unquoted value."""
+    raw = _RUST_LITERAL.match(text, start)
+    if raw:
+        delimiter = '"' + raw[1]
+        end = text.find(delimiter, raw.end())
+        return raw.end(), len(text) if end < 0 else end, len(delimiter)
     quote = ""
     prefix = _SOURCE_PREFIX.match(text, start)
     if prefix:
@@ -132,7 +157,7 @@ def _value_span(text: str, start: int) -> tuple[int, int, int]:
         quote = text[start : start + 3]
     elif text.startswith(('\\"', "\\'"), start):
         quote = text[start : start + 2]
-    elif text.startswith(('"', "'"), start):
+    elif text.startswith(('"', "'", "`"), start):
         quote = text[start]
     if quote:
         start += len(quote)
@@ -187,8 +212,20 @@ def _bare_end(text: str, match: re.Match[str], start: int, end: int) -> int:
     location = _SEARCH_PREFIX.match(text, line_start, match.start())
     if location:
         line_start = location.end()
-    if _ENV_ASSIGNMENT.fullmatch(text[line_start : match.end()]) or (
-        location and line_start == match.start() and match["operator"] == ":"
+    if (
+        _ENV_ASSIGNMENT.fullmatch(text[line_start : match.end()])
+        or (
+            match["operator"] == ":"
+            and not match["quote"]
+            and (
+                (location and line_start == match.start())
+                or _COMPLEX_ANNOTATION.match(text, start)
+            )
+        )
+        or (
+            match["operator"] in {"=", ":="}
+            and _COMPLEX_VALUE.match(text, start)
+        )
     ):
         tail = _NON_NEWLINE.match(text, start)
         return tail.end() if tail else start
@@ -247,7 +284,12 @@ def _mask_assignments(text: str) -> str:
     cursor = 0
     has_heredoc = "<<" in text
     for match in _ASSIGNMENT.finditer(text):
-        if match.start() < cursor or not is_sensitive_name(match["key"]):
+        if match.start() < cursor:
+            continue
+        key = match["key"]
+        if match["operator"] in {"=", ":="}:
+            key = _CAMEL_CASE.sub("_", key)
+        if not is_sensitive_name(key):
             continue
         if _is_source_syntax(text, match):
             continue
@@ -314,8 +356,10 @@ def sanitize(text: str) -> str:
     ANSI color codes are removed before matching. Signed diff lines and
     Terraform changes mask credentials on both sides of a change. Adjacent
     string literals and sensitive heredocs are masked through their end.
+    Common Python, TypeScript, Go and Rust string declarations keep their
+    annotations when the following assignment can be identified.
     Truncated ordinary quoted values are masked through their line; truncated
-    triple-quoted literals and PEM blocks through the remaining input.
+    multiline literals and PEM blocks through the remaining input.
     Repeated calls produce the same result.
 
     This heuristic intentionally has no allowlist and cannot guarantee removal

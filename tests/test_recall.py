@@ -556,3 +556,94 @@ def test_retrieve_one_exact_trace():
     )
     assert _run("show", key, "--trace", "t").returncode == 1
     assert _run("show", key, "--trace", "t42", "--full").returncode == 2
+
+
+@pytest.mark.parametrize(
+    "incident",
+    [
+        "GET 502 https://api.example.invalid/profile",
+        "502 Bad Gateway",
+        "CRITICAL Database exhausted",
+    ],
+)
+def test_tiny_budget_and_session_repeats_keep_incident_details(incident):
+    failed = f"2026-03-20T14:30:01Z {incident}\n"
+    noise = "2026-03-20T14:00:00Z INFO request accepted\n"
+    for _ in range(2):
+        result = _run(
+            "compress",
+            "gcloud run services logs read",
+            "--exit-code",
+            "0",
+            "--budget",
+            "10",
+            "--session",
+            "diagnosis",
+            "--format",
+            "json",
+            capture=noise * 28 + failed + noise * 32,
+        )
+        report = json.loads(result.stdout)
+        assert result.returncode == 0
+        assert report["budget_exceeded"]
+        assert not report["reused"]
+        assert incident in report["output"]
+        assert "2026-03-20T14:30:01Z" in report["output"]
+
+
+@pytest.mark.parametrize(
+    "command", ["docker logs --timestamps app", "kubectl logs --timestamps app"]
+)
+def test_timed_traceback_keeps_frames_and_source_after_masking(command):
+    noise = "2026-03-20T14:00:00Z INFO request accepted\n"
+    stack = [
+        "ERROR HTTP 502 trace_id=unique",
+        "Traceback (most recent call last):",
+        '  File "/app/service.py", line 7, in handle',
+        "    fetch_customer()",
+        "ValueError: user missing",
+    ]
+    text = "".join(f"2026-03-20T14:30:01Z {line}\n" for line in stack)
+    raw = noise * 40 + text + "API_TOKEN=synthetic-inert\n" + noise * 40
+    result = _run(
+        "compress", command, "--budget", "15", "--format", "json", capture=raw
+    )
+    report = json.loads(result.stdout)
+    assert report["budget_exceeded"]
+    assert text in report["output"]
+    assert "synthetic-inert" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("flags", [[], ["--remember"]])
+def test_budget_never_detaches_patch_evidence_from_its_file(flags):
+    changes = [
+        ("src/handlers/long_orders_controller.py", "bad order"),
+        ("x.py", "bad client"),
+        ("src/handlers/long_stores_controller.py", "bad store"),
+    ]
+    chunks = []
+    for path, error in changes:
+        chunks.append(
+            f"diff --git a/{path} b/{path}\n"
+            f"--- a/{path}\n+++ b/{path}\n@@ -12 +12 @@\n"
+            "-    return None\n"
+            f"+    raise ValueError('{error}')\n"
+        )
+    result = _run(
+        "compress",
+        "git diff",
+        "--budget",
+        "45",
+        "--format",
+        "json",
+        *flags,
+        capture="".join(chunks),
+    )
+    report = json.loads(result.stdout)
+    assert report["budget_exceeded"]
+    remaining = report["output"]
+    for path, error in changes:
+        assert path in remaining
+        assert error in remaining
+        assert remaining.index(path) < remaining.index(error)
+        remaining = remaining.split(error, 1)[1]
