@@ -19,6 +19,10 @@ import dataclasses
 import re
 from typing import NamedTuple
 
+_COMMIT = re.compile(
+    r"commit ([a-f0-9]{4,64})(?: \([^\r\n]*\))?\r?$", re.MULTILINE
+)
+_NEXT_HEADER = re.compile(r"^(?:diff|commit) ", re.MULTILINE)
 _HEADER = re.compile(
     r"^@@ -(\d{1,10})(?:,(\d{1,10}))? \+(\d{1,10})(?:,(\d{1,10}))? @@"
 )
@@ -143,9 +147,15 @@ def _parse(lines: list[str]) -> Patch | None:
         right = int(header[3])
         old_count = int(header[2] or 1)
         new_count = int(header[4] or 1)
+        # Git anchors empty ranges at the preceding line. Convert both
+        # sides to half-open intervals before checking for overlap.
+        left += int(not old_count)
+        right += int(not new_count)
         if (
-            (old_count and (not left or left < before or not old))
-            or (new_count and (not right or right < after or not new))
+            (old_count and (not left or not old))
+            or (new_count and (not right or not new))
+            or left < before
+            or right < after
             or not (old_count or new_count)
         ):
             return None
@@ -199,3 +209,22 @@ def parse(text: str) -> list[Patch]:
             return []
         result.append(patch)
     return result
+
+
+def read_diff(text: str) -> tuple[list[Patch], str]:
+    """Read a plain diff or a single commit with a standard git show header.
+
+    Args:
+        text: A masked capture, including any commit preamble.
+
+    Returns:
+        Validated patches and the supplied commit ID, if any. Author, ref
+        names and commit messages are excluded from file selections.
+    """
+    header = _COMMIT.match(text)
+    if not header:
+        return parse(text), ""
+    start = _NEXT_HEADER.search(text, header.end())
+    if not start:
+        return [], ""
+    return parse(text[start.start() :]), header[1]

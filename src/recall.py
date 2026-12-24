@@ -198,9 +198,10 @@ def select_lines(
         if lines is None:
             return text
         return "".join(patches.physical_lines(text)[lines[0] - 1 : lines[1]])
-    if text.startswith("diff --git "):
+    if text.startswith(("diff --git ", "commit ")):
+        items, _ = patches.read_diff(text)
         files = []
-        for patch in patches.parse(text):
+        for patch in items:
             if filename and filename in (patch.old, patch.new):
                 files.append(
                     patch.text

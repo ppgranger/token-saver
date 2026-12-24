@@ -84,7 +84,8 @@ token-saver show ID --file src/auth.py --lines 15:25
 ```
 
 A complete, supported unified Git patch can become a per-file summary with
-addition and removal counts. For edits in place the range addresses the new
+addition and removal counts. A single standard `git show` capture also
+supports file selection and can include a commit ID in the summary. For edits in place the range addresses the new
 file. Use the old name to address the previous side of a rename or a deletion.
 Only lines present in the patch are available. For combined, binary or
 incomplete patches, inspect the saved text with `--full` instead.

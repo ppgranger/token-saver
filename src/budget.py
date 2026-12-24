@@ -40,10 +40,12 @@ def important(line: str) -> bool:
 
 def _manifest(text: str, required: tuple[str, ...]) -> str | None:
     """Build a navigable overview only for a complete recoverable patch."""
-    items = patches.parse(text)
+    items, commit = patches.read_diff(text)
     if not items:
         return None
     labels = [f"{len(items)} file(s) changed"]
+    if commit:
+        labels.append(f"Git commit {commit}")
     for item in items:
         labels.append(item.label())
         for row in item.rows:

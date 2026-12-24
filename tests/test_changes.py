@@ -163,7 +163,15 @@ def test_git_show_matches_pytest_frames_without_echoing_private_metadata():
         "Date:   Thu Dec 24 11:14:00 2026 +0100\n\n"
         "    A private commit message\n\n" + _CLIENT
     )
-    patch = _remember("compress", "git show", capture=capture)
+    patch = _remember(
+        "compress", "git show", "--budget", "100", capture=capture
+    )
+    assert recall.read(patch, filename="pkg/client.py") == _CLIENT
+    assert recall.read(patch, filename="pkg/client.py", lines=(3, 3)) == (
+        "+        return validate()\n"
+    )
+    assert f"Git commit {commit}" in recall.read(patch)
+    assert "private" not in recall.read(patch)
     diagnostic = _save(
         "========================= FAILURES =========================\n"
         "____________ TestClient.test_send[private-value] ____________\n"
@@ -439,6 +447,8 @@ def test_git_c_quoted_utf8_filename_round_trips_without_rewriting_patch():
     [
         "@@ -1 +1,2 @@\n-old\n+new\n",
         "@@ -1 +1 @@\n-old\n+new\n+extra\n",
+        "@@ -2 +2 @@\n-old\n+new\n@@ -0,0 +3 @@\n+overlap\n",
+        "@@ -2 +2 @@\n-old\n+new\n@@ -3 +0,0 @@\n-overlap\n",
         "@@ -0 +0 @@\n-old\n+new\n",
         "@@ -1 +1 @@\n-old\n+new\n@@ -1 +1 @@\n-other\n+conflict\n",
     ],

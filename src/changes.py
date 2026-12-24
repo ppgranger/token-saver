@@ -20,10 +20,6 @@ import re
 from src import patches
 from src import recall
 
-_COMMIT = re.compile(
-    r"commit ([a-f0-9]{4,64})(?: \([^\r\n]*\))?\r?$", re.MULTILINE
-)
-_NEXT_HEADER = re.compile(r"^(?:diff|commit) ", re.MULTILINE)
 _INDEX = re.compile(
     r"^index ([a-f0-9]{4,64}\.\.[a-f0-9]{4,64})(?: [0-7]{6})?\r?$",
     re.MULTILINE,
@@ -44,17 +40,6 @@ _LOCATION = re.compile(
 def _path(path: str) -> str:
     """Compare displayed paths, never resolving them on disk."""
     return path.replace("\\", "/").removeprefix("./")
-
-
-def _read_diff(text: str) -> tuple[list[patches.Patch], str]:
-    """Skip a single git show preamble without echoing its author or message."""
-    header = _COMMIT.match(text)
-    if not header:
-        return patches.parse(text), ""
-    start = _NEXT_HEADER.search(text, header.end())
-    if not start:
-        return [], ""
-    return patches.parse(text[start.start() :]), header[1]
 
 
 def _locations(text: str) -> dict[tuple[str, int], str]:
@@ -212,7 +197,7 @@ def explain(
         prior = recall.read(previous, full=True, session=session)
         if prior is None:
             raise ValueError("Missing previous run")
-    files, commit = _read_diff(patch or "")
+    files, commit = patches.read_diff(patch or "")
     if not files or diagnostics is None:
         raise ValueError("Expected patch and diagnostics")
     matches = _correlate(
