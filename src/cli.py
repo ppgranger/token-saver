@@ -282,6 +282,10 @@ def cmd_explain(args):
 
 def main():
     """CLI entry point."""
+    # Keep optional CLI adapters out of library imports.
+    # pylint: disable-next=import-outside-toplevel
+    from src import context_cli  # noqa: PLC0415
+
     # Defer this adapter dependency until its command or hook is used.
     # pylint: disable-next=import-outside-toplevel
     from src import delta_cli  # noqa: PLC0415
@@ -298,6 +302,7 @@ def main():
     subparsers = parser.add_subparsers(dest="command")
     quality_cli.add_quality_parsers(subparsers)
     delta_cli.add_delta_parsers(subparsers)
+    context_cli.add_context_parsers(subparsers)
 
     # version
     subparsers.add_parser("version", help="Show current version")

@@ -63,6 +63,12 @@ uses those objects directly; it does not ask the registry to parse output.
 | `src/delta_redaction.py` | Mask recognized secret formats before Delta uses captured output. | Deterministic text transformation; not a universal secret detector. |
 | `src/delta_store.py` | Retain private, bounded, expiring snapshots. | Separate SQLite database containing already sanitized payloads and hashed scope metadata. |
 | `src/delta_cli.py` | Read snapshot details and clear retained history. | CLI presentation and status codes; does not rerun commands. |
+| `src/recall.py` | Mask and store opted-in captures and select saved rows. | Dedicated store with separate expiry and quota. Path filters never open files. |
+| `src/budget.py` and `src/patches.py` | Select whole lines, validate unified hunks and build recoverable previews. | The CLI restores ordinary output on storage failure. |
+| `src/outline.py`, `src/outline_blocks.py` and `src/outline_lexer.py` | Index Python syntax and common JS, TS, Go, Java and Rust declarations. | No source imports or evaluation. |
+| `src/changes.py` | Match captured frames to edited lines and saved symbols. | Uses stored observations only. |
+| `src/mcp_server.py` | Serve two read-only stdio tools. | Requires full IDs scoped to the same directory, version and session. |
+| `src/context_cli.py` | Handle `outline`, `show`, `changes`, `mcp` and `recall clear`. | Bounds local file reads and reports retrieval errors. |
 
 ## SOLID in practice
 
@@ -134,6 +140,9 @@ The optional capabilities on `Processor` have behavioral obligations:
 - `handles_failure` opts into processing output from a known failed command.
   Otherwise the engine selects the generic fallback for that failure.
 - `wants_exit_code` means `process()` also accepts the `exit_code` keyword.
+- `preserve_on_mismatch` protects search hits and incidents from generic
+  truncation if the size check rejects a specialized result. A processor's
+  redactions always take priority over the size check.
 - `redacted_secrets()` identifies calls whose redacted result must survive the
   compression-ratio acceptance check. The engine exposes this fact in
   `last_event["redacted"]`; adapters must not reparse the original output after
@@ -162,7 +171,7 @@ processor's masking takes precedence over constructing a snapshot from raw text.
 
 For eligible input, Delta masks recognized secrets before asking
 `CompressionEngine.diagnostics()` to delegate to the selected processor. The
-engine has no pytest- or Ruff-specific branches. The existing test and lint
+engine contains no tool-specific parsers. Test, lint, build, Terraform and Git
 processors opt into the diagnostic contract. Parsers provide stable identifiers,
 complete diagnostic details, explicitly observed passing test IDs, a current
 summary, and retained surrounding context. They perform no persistence.
@@ -199,7 +208,7 @@ Insertion order selects the latest snapshot and enforces the count cap. Records
 dated in the future after a backward clock adjustment are discarded on access,
 so a clock change cannot extend retention or evict a fresh result in their favor.
 
-The three Delta configuration settings are global/environment-only because they
+The Delta and Recall configuration settings are global/environment-only because they
 control retaining captured output. They are separate from ordinary compression
 thresholds and from the metadata-only savings database. This boundary keeps
 stateless `compress()` behavior and existing processor extension points intact.

@@ -95,18 +95,22 @@ design.
 
 Project configuration cannot set `user_processors_dir`, `disabled_processors`,
 or `redaction_allowlist`, which control trusted code and secret masking.
-It also cannot enable Delta recording or change its retention limits:
-`delta_enabled`, `delta_retention_hours`, and `delta_max_runs` require global
+It also cannot enable Delta or Recall recording or change retention limits.
+The `delta_*` and `recall_*` settings require global
 configuration or environment variables. A project may still tune ordinary
 compression thresholds, so review its configuration when output matters.
 
 ## Does Token-Saver keep diagnostic output on disk?
 
 Ordinary compression and savings tracking do not archive output. The optional
-[Experimental Delta](delta.md) retains sanitized pytest and Ruff snapshots locally
-when explicitly enabled. Its defaults are 24 hours and at most 100 snapshots.
+[Delta](delta.md) and [Context Recall](context.md) retain masked snapshots in
+separate local databases when enabled. Each defaults to 24 hours and at most
+100 snapshots. Passing `--remember` opts in for one capture. Passing
+`--session NAME` to `compress` or `outline` also saves a capture and lets
+an MCP server in that directory and session retrieve it by full ID.
 Masking recognizes common secret formats but cannot identify every secret.
-Use `token-saver delta clear` to remove snapshots and reset comparisons.
+Use `token-saver delta clear` to reset comparisons and `token-saver recall clear`
+to remove saved contexts.
 
 ## How do I turn it off temporarily?
 

@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pathlib
 import re
 import sqlite3
 import stat
@@ -96,6 +97,54 @@ def _decode(payload: str) -> dict[str, Any]:
     if not isinstance(result, dict):
         raise ValueError("Invalid Delta snapshot")
     return result
+
+
+def read_only(
+    directory: str, run_id: str, *, retention_hours: int, max_runs: int
+) -> dict[str, Any] | None:
+    """Read one live ID without creating files, changing permissions or pruning.
+
+    Args:
+        directory: Trusted private store directory.
+        run_id: Full opaque snapshot identifier.
+        retention_hours: Validated expiration window.
+        max_runs: Validated count of most recent records available.
+
+    Returns:
+        Decoded record, or None for unknown, expired and out-of-quota IDs.
+
+    Raises:
+        ValueError: Invalid identifier, database type or schema.
+        OSError: Unsafe directory or file access.
+        sqlite3.Error: Database failure.
+    """
+    if not _RUN_ID_PATTERN.fullmatch(run_id):
+        raise ValueError("Invalid snapshot ID")
+    path = pathlib.Path(directory) / "snapshots.sqlite3"
+    if not path.exists():
+        return None
+    metadata = path.lstat()
+    if (
+        not stat.S_ISDIR(path.parent.lstat().st_mode)
+        or not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_nlink != 1
+    ):
+        raise ValueError("Unsafe snapshot path")
+    uri = path.absolute().as_uri() + "?mode=ro"
+    connection = sqlite3.connect(uri, uri=True, timeout=5)
+    try:
+        if connection.execute("PRAGMA user_version").fetchone()[0] != 1:
+            raise ValueError("Invalid snapshot version")
+        now = time.time()
+        row = connection.execute(
+            "SELECT payload FROM (SELECT run_id, payload FROM snapshots "
+            "WHERE created > ? AND created <= ? ORDER BY rowid DESC LIMIT ?) "
+            "WHERE run_id = ?",
+            (now - retention_hours * 3600, now, max_runs, run_id),
+        ).fetchone()
+        return _decode(row[0]) if row else None
+    finally:
+        connection.close()
 
 
 class Store:
@@ -271,6 +320,32 @@ class Store:
                 "SELECT payload FROM snapshots WHERE run_id = ?", (run_id,)
             ).fetchone()
         return _decode(row[0]) if row is not None else None
+
+    def get_by_prefix(self, prefix: str) -> dict[str, Any] | None:
+        """Read a snapshot only if its ID prefix is unambiguous.
+
+        Args:
+            prefix: Five to 32 lowercase hexadecimal characters.
+
+        Returns:
+            The unique matching record or None for a missing or expired ID.
+
+        Raises:
+            ValueError: Invalid prefix, ambiguous match or invalid payload.
+            sqlite3.Error: The database cannot be read or pruned.
+        """
+        if not re.fullmatch(r"[0-9a-f]{5,32}", prefix):
+            raise ValueError("Invalid snapshot ID")
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._prune()
+            rows = self._connection.execute(
+                "SELECT payload FROM snapshots WHERE run_id GLOB ? LIMIT 2",
+                (prefix + "*",),
+            ).fetchall()
+        if len(rows) > 1:
+            raise ValueError("Ambiguous snapshot ID")
+        return _decode(rows[0][0]) if rows else None
 
     def clear(self) -> int:
         """Delete all snapshots, returning the number of removed records.

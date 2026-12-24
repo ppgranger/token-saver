@@ -20,7 +20,8 @@
 
 - [Compression quality gates](https://ppgranger.github.io/token-saver/quality-gates/): Offline compression and replay checks for saved logs, token budgets, and required diagnostics.
 - [Architecture](https://ppgranger.github.io/token-saver/architecture/): Component responsibilities and extension points for contributors.
-- [Delta](https://ppgranger.github.io/token-saver/delta/): Experimental v3 pytest and Ruff diagnostic comparisons, opt-in local retention, and detail retrieval.
+- [Delta](https://ppgranger.github.io/token-saver/delta/): Compare test, lint, build, infrastructure and Git diagnostics with opt-in history.
+- [Context Recall and Code Outline](https://ppgranger.github.io/token-saver/context/): Explore six languages, select saved diffs, traces and symbols, correlate diagnostic locations and share captures through read-only MCP.
 
 - [Codex setup](https://ppgranger.github.io/token-saver/codex/): Opt-in shell wrapper and AGENTS.md instructions for Codex.
 - [Optional Markdown workflow](https://ppgranger.github.io/token-saver/markdown-workflow/): A disposable-file Texio evaluation alongside targeted reads and output compression.
@@ -47,11 +48,11 @@
 - [db_query](https://ppgranger.github.io/token-saver/processors/db_query/): Database query result output.
 - [jq_yq](https://ppgranger.github.io/token-saver/processors/jq_yq/): Large JSON/YAML output from jq and yq.
 - [network](https://ppgranger.github.io/token-saver/processors/network/): HTTP client output (curl, wget).
-- [search](https://ppgranger.github.io/token-saver/processors/search/): grep, find, ripgrep output.
+- [search](https://ppgranger.github.io/token-saver/processors/search/): Prioritize definitions and diagnostics in grep and ripgrep results.
 - [file_listing](https://ppgranger.github.io/token-saver/processors/file_listing/): Directory listing commands (ls, tree, find).
 - [file_content](https://ppgranger.github.io/token-saver/processors/file_content/): Content-aware compression for file viewing commands.
 - [ssh](https://ppgranger.github.io/token-saver/processors/ssh/): Non-interactive SSH and SCP output.
-- [structured_log](https://ppgranger.github.io/token-saver/processors/structured_log/): JSON Lines log output from log tailing tools.
+- [structured_log](https://ppgranger.github.io/token-saver/processors/structured_log/): Group incidents from Cloud Run, Cloud Logging, Stern and Kubetail with statuses and traces.
 - [syslog](https://ppgranger.github.io/token-saver/processors/syslog/): journalctl and dmesg output.
 - [system_info](https://ppgranger.github.io/token-saver/processors/system_info/): Disk and file counting commands.
 - [env](https://ppgranger.github.io/token-saver/processors/env/): Environment variable listing commands.
