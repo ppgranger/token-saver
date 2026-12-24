@@ -35,7 +35,12 @@ of the existing automatic Claude Code and Antigravity hooks.
 - Repeat `--preserve TEXT` for each required literal. The filter exits with
   status 1 if any literal is missing from either the input or the output.
   Diagnostics give the failing index and never restore masked values.
+- `--budget N` adapts the preview to a soft estimate. Known nonzero command
+  exits skip further sampling. Protected lines can exceed the target. JSON
+  reports `budget_exceeded`. Use `--max-tokens` to enforce a hard check on
+  the final text, including any reference to an earlier output.
 - `--remember` opts into [Context Recall](context.md) for this input.
+  `--session NAME` also saves the input and enables repeat detection.
 
 The exit status is the **filter/check status**, not the original command's status.
 When composing a shell pipeline, capture or propagate upstream failures explicitly;
@@ -115,8 +120,8 @@ Replay reports contain case names, processor names, measurements and failed chec
 indices. They do not include command strings, captured output or required text.
 Choose non-sensitive case names and sanitize fixtures before committing them.
 `compress --format json` intentionally includes the compressed output.
-Neither command writes savings history. Only `compress --remember` stores
-a masked capture. Replay remains stateless.
+Neither command writes savings history. Use `compress --remember` or
+`compress --session NAME` to store a masked capture. Replay remains stateless.
 
 Both use the current Token-Saver configuration and installed processors. Pin the
 revision and configuration in CI for reproducibility; replay itself does not run

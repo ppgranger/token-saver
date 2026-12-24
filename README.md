@@ -13,10 +13,11 @@ leave more room for the code, instructions, and next decision. Compression runs
 locally, without another model call or an output upload.
 
 **New in v4** — find definitions among hundreds of references, group repeated
-Cloud Run errors with their HTTP statuses and traces, and explore Python
-signatures before reading a full implementation. [Context Recall](docs/context.md)
-can keep a masked local copy for follow-up questions. [Delta](#delta-changes-between-runs)
-now compares six more tool families. Both storage features are opt-in.
+Cloud Run errors by status and trace, and explore code in six languages.
+Use [Context Recall](docs/context.md) to start with a short diff, open one
+hunk and check whether a failing test points to an edited line. Share saved
+evidence with a local assistant via read-only MCP. [Delta](#delta-changes-between-runs)
+compares six more tool families. Both storage features are opt-in.
 
 **36 specialized processors** cover git, pytest, jest, cargo, go, docker,
 kubernetes, terraform, pulumi, helm, ansible, aws, gcloud, and more. Their rules
@@ -523,8 +524,14 @@ After installation the `token-saver` command is available. If `~/.local/bin` is 
 | `token-saver replay quality.json` | Check captured fixtures against preservation and budget contracts |
 | `token-saver replay quality.json --format json` | Content-free quality report for CI |
 | `token-saver compress 'rg -n login' --preserve 'def login' --remember` | Verify a literal survived and retain a masked capture for follow-up |
+| `token-saver compress 'git diff' --budget 600 --remember` | Start with a file summary for a supported patch and retain the masked diff |
+| `token-saver compress 'rg login' --session fix` | Save in a named session and reference eligible identical results |
+| `token-saver show ID --trace tr-502` | Select log records with this trace or request ID |
+| `token-saver show ID --symbol Client.login` | Read a symbol from a saved outline |
+| `token-saver changes DIFF_ID TEST_ID --source CODE_ID` | Match captured diagnostic locations to added lines and symbols |
+| `token-saver mcp --session fix` | Serve selected captures to an MCP client over stdio |
 | `token-saver show ID` | Read the saved preview without re-executing the command |
-| `token-saver show ID --file src/auth.py --lines 120:180` | Select captured search hits by exact path and inclusive source line range |
+| `token-saver show ID --file src/auth.py --lines 120:180` | Select search hits or a unified diff by exact path and inclusive line range |
 | `token-saver show ID --lines 10:15` | Read rows 10 through 15 of the masked capture |
 | `token-saver show ID --full` | Read the complete masked capture |
 | `token-saver recall clear` | Delete Recall history independently of Delta |
@@ -572,7 +579,22 @@ python3 bin/token-saver outline src/engine.py --symbol CompressionEngine.compres
 rg -n --no-heading 'compress' src | python3 bin/token-saver compress 'rg -n compress src' --remember
 ```
 
-Use the Context ID printed on stderr with `token-saver show ID --file src/core.py`.
+Use the Context ID printed on stderr with `token-saver show ID --file src/engine.py`.
+Outlines support Python, JavaScript, TypeScript, Go, Java and Rust. Python
+uses its syntax tree. The other five use language-specific lexical rules.
+
+To explore a large diff, replace `ID` with the returned identifier and
+`src/engine.py` with a path listed in the preview.
+
+```bash
+git diff --no-color | token-saver compress 'git diff' --remember --budget 600
+token-saver show ID --file src/engine.py
+token-saver show ID --file src/engine.py --lines 120:180
+```
+
+`--budget` is a soft target. Known command failures skip further sampling.
+Use `--max-tokens` to return a failed check on an overrun.
+
 In JSON mode, `compress --remember` includes `context_id` in its report.
 `show` only filters what the command actually returned. Use `outline` to
 inspect a file on disk. `--preserve TEXT` can be repeated to check that each
@@ -1030,7 +1052,7 @@ cannot detect every secret. Disable `delta_enabled` to stop new captures and run
 secure erasure from filesystem snapshots or backups.
 
 [Context Recall](docs/context.md) stores masked previews and full captures
-in its own private database when you pass `--remember` or opt into automatic
+in its own private database with `--remember`, `--session NAME` or automatic
 wrapper capture. Use `token-saver recall clear` to delete these separately.
 
 ### How the hook is hardened

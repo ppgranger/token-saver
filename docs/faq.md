@@ -105,7 +105,9 @@ compression thresholds, so review its configuration when output matters.
 Ordinary compression and savings tracking do not archive output. The optional
 [Delta](delta.md) and [Context Recall](context.md) retain masked snapshots in
 separate local databases when enabled. Each defaults to 24 hours and at most
-100 snapshots. Passing `--remember` opts in for that single capture.
+100 snapshots. Passing `--remember` opts in for one capture. Passing
+`--session NAME` to `compress` or `outline` also saves a capture and lets
+an MCP server in that directory and session retrieve it by full ID.
 Masking recognizes common secret formats but cannot identify every secret.
 Use `token-saver delta clear` to reset comparisons and `token-saver recall clear`
 to remove saved contexts.

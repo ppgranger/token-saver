@@ -64,8 +64,11 @@ uses those objects directly; it does not ask the registry to parse output.
 | `src/delta_store.py` | Retain private, bounded, expiring snapshots. | Separate SQLite database containing already sanitized payloads and hashed scope metadata. |
 | `src/delta_cli.py` | Read snapshot details and clear retained history. | CLI presentation and status codes; does not rerun commands. |
 | `src/recall.py` | Mask and store opted-in captures and select saved rows. | Dedicated store with separate expiry and quota. Path filters never open files. |
-| `src/outline.py` | Parse Python text and render signatures or one definition. | Operates on source text without imports or evaluation. |
-| `src/context_cli.py` | Handle `outline`, `show` and `recall clear`. | Bounds local file reads and reports retrieval errors. |
+| `src/budget.py` and `src/patches.py` | Select whole lines, validate unified hunks and build recoverable previews. | The CLI restores ordinary output on storage failure. |
+| `src/outline.py`, `src/outline_blocks.py` and `src/outline_lexer.py` | Index Python syntax and common JS, TS, Go, Java and Rust declarations. | No source imports or evaluation. |
+| `src/changes.py` | Match captured frames to edited lines and saved symbols. | Uses stored observations only. |
+| `src/mcp_server.py` | Serve two read-only stdio tools. | Requires full IDs scoped to the same directory, version and session. |
+| `src/context_cli.py` | Handle `outline`, `show`, `changes`, `mcp` and `recall clear`. | Bounds local file reads and reports retrieval errors. |
 
 ## SOLID in practice
 

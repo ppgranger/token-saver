@@ -83,6 +83,19 @@ class Processor(abc.ABC):
         del command, output
         return self.preserve_on_mismatch
 
+    def mask_fallback(self, output: str) -> str | None:
+        """Mask without compressing when thresholds or failure skip processing.
+
+        Args:
+            output: Original text known to require redaction.
+
+        Returns:
+            Masked text preserving diagnostics. None declines persistence
+            without forcing legacy plugins to process unsupported formats.
+        """
+        del output
+        return None
+
     def redacted_secrets(self, command: str, output: str) -> bool:
         """True if ``process(command, output)`` will redact secrets from output.
 

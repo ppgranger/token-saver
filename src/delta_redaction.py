@@ -23,10 +23,14 @@ import re
 
 _MASK = "***"
 _COLOR = re.compile(r"\x1b\[[\d;]*m")
+_PYTHON_TYPE = (
+    r"(?:(?:typing\.)?Optional\[[ \t]*(?:str|bytes)[ \t]*\]|"
+    r"(?:str|bytes)(?:[ \t]*\|[ \t]*None)?)"
+)
 _ASSIGNMENT = re.compile(
     r"(?:(?<![\w.-])|(?<=^-))(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,127})"
     r"(?P<quote>\\?[\"'])?"
-    r"(?:[ \t]*:[ \t]*(?:str|bytes)(?:[ \t]*\|[ \t]*None)?"
+    rf"(?:[ \t]*:[ \t]*{_PYTHON_TYPE}"
     r"(?=[ \t]*=))?[ \t]*(?P<operator>[:=])(?![:=])[ \t]*",
     re.MULTILINE,
 )
@@ -62,11 +66,20 @@ _ENV_ASSIGNMENT = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*"
 )
 _TRANSITION = re.compile(r"""["'][ \t]+->[ \t]+""")
-_SOURCE_LOCATION = re.compile(r"[0-9]{1,10}:")
-_SOURCE_SUFFIX = re.compile(r"\.(?:pyi?|[jt]sx?|go|rs|java|cpp|rb|php)$")
-_PARAMETER_TYPE = re.compile(
-    r"(?:str|bytes)(?:[ \t]*\|[ \t]*None)?[ \t]*(?=[,)])"
+_HEREDOC = re.compile(
+    r"(?:[^\r\n]*?->[ \t]+)?<<-?([A-Za-z_][\w-]*)[ \t]*(?=[\r\n]|\Z)"
 )
+_PARENTHESIS = re.compile(r"\([ \t\r\n]*")
+_ADJACENT = re.compile(r"[ \t]*(?:\+[ \t]*)?(?:\\\r?\n[ \t]*)?")
+_GROUPED = re.compile(r"[ \t\r\n]*(?:\+[ \t\r\n]*)?")
+_SOURCE_LOCATION = re.compile(r"[0-9]{1,10}:")
+_SOURCE_SUFFIX = re.compile(
+    r"\.(?:pyi?|[jt]sx?|go|rs|java|cpp|rb|php|ya?ml|toml|json|env|ini)$"
+)
+_SEARCH_PREFIX = re.compile(
+    r"(?:[a-zA-Z]:[\\/])?[^:\r\n]+\.\w+:(?:\d+:){0,2}[ \t]*"
+)
+_PARAMETER_TYPE = re.compile(rf"{_PYTHON_TYPE}[ \t]*(?=[,)])")
 _FUNCTION_HEADER = re.compile(r"\bdef\s+[\w.]+\([^()]*$")
 
 
@@ -109,8 +122,8 @@ def _quoted_end(text: str, start: int, quote: str) -> int:
     return index
 
 
-def _value_span(text: str, start: int) -> tuple[int, int, bool]:
-    """Return a value's content bounds and whether quotes surround it."""
+def _value_span(text: str, start: int) -> tuple[int, int, int]:
+    """Return content bounds and quote width, zero for an unquoted value."""
     quote = ""
     prefix = _SOURCE_PREFIX.match(text, start)
     if prefix:
@@ -123,9 +136,37 @@ def _value_span(text: str, start: int) -> tuple[int, int, bool]:
         quote = text[start]
     if quote:
         start += len(quote)
-        return start, _quoted_end(text, start, quote), True
+        return start, _quoted_end(text, start, quote), len(quote)
     value = _BARE_VALUE.match(text, start)
-    return start, value.end() if value else start, False
+    return start, value.end() if value else start, 0
+
+
+def _heredoc_end(text: str, opener: re.Match[str]) -> int:
+    """Consume sensitive Terraform blocks through the named end or EOF."""
+    for line in _NON_NEWLINE.finditer(text, opener.end()):
+        marker = line.group().strip()
+        if marker == opener[1] or marker.startswith(opener[1] + " -> "):
+            return line.end()
+    return len(text)
+
+
+def _masked_literals(
+    text: str, start: int, end: int, width: int, *, grouped: bool
+) -> tuple[str, int]:
+    """Mask each adjacent Python source literal without joining lines."""
+    chunks = []
+    separator = _GROUPED if grouped else _ADJACENT
+    while True:
+        chunks.append(_NON_NEWLINE.sub(_MASK, text[start:end]))
+        gap = separator.match(text, end + width)
+        if gap is None:
+            break
+        next_start, next_end, width = _value_span(text, gap.end())
+        if not width:
+            break
+        chunks.append(text[end:next_start])
+        start, end = next_start, next_end
+    return "".join(chunks), end
 
 
 def _bare_end(text: str, match: re.Match[str], start: int, end: int) -> int:
@@ -143,7 +184,12 @@ def _bare_end(text: str, match: re.Match[str], start: int, end: int) -> int:
         )
         + 1
     )
-    if _ENV_ASSIGNMENT.fullmatch(text[line_start : match.end()]):
+    location = _SEARCH_PREFIX.match(text, line_start, match.start())
+    if location:
+        line_start = location.end()
+    if _ENV_ASSIGNMENT.fullmatch(text[line_start : match.end()]) or (
+        location and line_start == match.start() and match["operator"] == ":"
+    ):
         tail = _NON_NEWLINE.match(text, start)
         return tail.end() if tail else start
     if match.start() > 0 and text[match.start() - 1] in "?&":
@@ -171,19 +217,37 @@ def _is_source_syntax(text: str, match: re.Match[str]) -> bool:
         ("Permission denied", "No such file or directory"), match.end()
     ):
         return True
+    # A credential-like filename must not consume the actual assignment.
+    # Both rg and grep may omit the line number before a matched line.
     return bool(
-        _SOURCE_LOCATION.match(text, match.end())
-        and _SOURCE_SUFFIX.search(match["key"])
-        and (not prefix or prefix.endswith(("/", "\\")))
+        (not prefix or prefix.endswith(("/", "\\")))
+        and (_SOURCE_SUFFIX.search(match["key"]) or prefix)
+        and (
+            _SOURCE_LOCATION.match(text, match.end())
+            or _ASSIGNMENT.match(text, match.end())
+        )
     )
+
+
+def is_sensitive_name(name: str) -> bool:
+    """Identify a credential key using the same rules as retained captures.
+
+    Args:
+        name: Identifier without its assignment operator or value.
+
+    Returns:
+        True when a recognized credential word occurs at a name boundary.
+    """
+    return bool(_SECRET_NAME.search(name))
 
 
 def _mask_assignments(text: str) -> str:
     """Mask recognized values while retaining adjacent diagnostic content."""
     parts: list[str] = []
     cursor = 0
+    has_heredoc = "<<" in text
     for match in _ASSIGNMENT.finditer(text):
-        if match.start() < cursor or not _SECRET_NAME.search(match["key"]):
+        if match.start() < cursor or not is_sensitive_name(match["key"]):
             continue
         if _is_source_syntax(text, match):
             continue
@@ -192,12 +256,26 @@ def _mask_assignments(text: str) -> str:
             scheme = _AUTH_SCHEME.match(text, start)
             if scheme:
                 start = scheme.end()
-        start, end, quoted = _value_span(text, start)
-        if not quoted:
+        heredoc = _HEREDOC.match(text, start) if has_heredoc else None
+        if heredoc:
+            end = _heredoc_end(text, heredoc)
+            parts.append(text[cursor:start])
+            parts.append(_NON_NEWLINE.sub(_MASK, text[start:end]))
+            cursor = end
+            continue
+        parenthesis = _PARENTHESIS.match(text, start)
+        value_start = parenthesis.end() if parenthesis else start
+        start, end, width = _value_span(text, value_start)
+        if width:
+            replacement, end = _masked_literals(
+                text, start, end, width, grouped=parenthesis is not None
+            )
+        else:
             end = _bare_end(text, match, start, end)
+            replacement = _NON_NEWLINE.sub(_MASK, text[start:end])
         # A Terraform attribute change names only its first value. The
         # replacement may be sensitive even when the previous value was empty.
-        transition = _TRANSITION.match(text, end) if quoted else None
+        transition = _TRANSITION.match(text, end) if width else None
         if transition:
             new_start, new_end, _ = _value_span(text, transition.end())
             # Outline and Recall address the original physical line numbers.
@@ -205,7 +283,7 @@ def _mask_assignments(text: str) -> str:
             parts.extend(
                 (
                     text[cursor:start],
-                    _MASK,
+                    replacement or _MASK,
                     text[end:new_start],
                     masked or _MASK,
                 )
@@ -214,8 +292,7 @@ def _mask_assignments(text: str) -> str:
             continue
         if start == end:
             continue
-        replacement = _NON_NEWLINE.sub(_MASK, text[start:end])
-        if not quoted and match["quote"] and match["operator"] == ":":
+        if not width and match["quote"] and match["operator"] == ":":
             # Keep JSON or dictionary syntax valid when the value was numeric.
             replacement = match["quote"] + _MASK + match["quote"]
         parts.append(text[cursor:start])
@@ -235,7 +312,8 @@ def sanitize(text: str) -> str:
     Unquoted environment assignment lines mask the entire remaining value,
     including spaces and punctuation; URL queries retain parameter delimiters.
     ANSI color codes are removed before matching. Signed diff lines and
-    Terraform changes mask credentials on both sides of a change.
+    Terraform changes mask credentials on both sides of a change. Adjacent
+    string literals and sensitive heredocs are masked through their end.
     Truncated ordinary quoted values are masked through their line; truncated
     triple-quoted literals and PEM blocks through the remaining input.
     Repeated calls produce the same result.

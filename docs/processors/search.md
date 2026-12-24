@@ -9,14 +9,17 @@ parent: Processors
 
 The `search` processor (priority 35) handles `rg`, `grep`, `ag`, `fd` and
 `fdfind`. It looks for declarations and diagnostics before sampling ordinary
-references. For example, a definition after 40 calls remains visible with
-its path and line number.
+references. It recognizes common function, class and method declarations,
+including typed TypeScript methods and arrow functions. It keeps displayed
+locations, including paths without extensions such as `bin/auth:def login():`.
+Use `-n` to include source line numbers.
 
 ```bash
 rg -n --no-heading login src | token-saver compress 'rg -n login src' --preserve 'def login'
 ```
 
-A representative excerpt from a long search looks like this.
+In this example, the search found 40 calls followed by a definition on line
+121. The default sample puts the definition first.
 
 ```text
 41 matches across 1 file:
@@ -30,9 +33,10 @@ src/auth.py: (40 matches)
   ... (37 more)
 ```
 
-Recognition is line-based. Multiline or unfamiliar syntax can be missed.
-Short results and explicit `--heading` or `--json` formats pass through after
-masking. For more than 30 files of ordinary references, the processor groups
+Recognition is line-based. Some multiline or unfamiliar declarations may be
+missed. Recognized credentials are masked even on short or failed searches.
+Short results and explicit `--heading` or `--json` output skip sampling.
+For more than 30 files of ordinary references, the processor groups
 by directory and samples up to three files per directory. `fd` and `fdfind`
 use directory grouping for path lists. Binary-match notices may be omitted.
 

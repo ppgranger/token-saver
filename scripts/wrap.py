@@ -626,6 +626,8 @@ def main():
     if stderr:
         output = (output + "\n" + stderr) if output else stderr
     original_size = len(output)
+    cap = config.get("max_output_bytes")
+    truncated = bool(cap and 0 < cap < original_size)
     output = _cap_output(output)
     session = os.environ.get("TOKEN_SAVER_SESSION", "")
     if not output.strip() and (
@@ -637,13 +639,16 @@ def main():
         not dry_run
         and config.get("recall_enabled")
         and config.get("enabled")
-        and original_size == len(output)
+        and not truncated
         and not shell_syntax.has_unquoted(
             command_str, ("|", "&", ";", "\n", "<", ">", "$(", "`")
         )
     )
+    masked = False
     if remember:
-        output = delta_redaction.sanitize(output)
+        safe = delta_redaction.sanitize(output)
+        masked = safe != output
+        output = safe
     primary_cmd = src.chain_utils.extract_primary_command(command_str)
     result = core.compress(
         primary_cmd, output, engine=engine, exit_code=returncode
@@ -678,9 +683,18 @@ def main():
     if remember:
         display = result.compressed
         if len(display) < len(output) and not engine.last_event.get("redacted"):
-            context_id = recall.remember(output, display)
-            if context_id:
-                hint = f"[Context ID: {context_id}]"
+            saved = recall.retain(
+                output,
+                display,
+                session=session,
+                command=command_str,
+                status=returncode,
+                reuse=bool(session) and not masked,
+            )
+            if saved.repeated:
+                display = saved.repeated
+            elif saved.context_id:
+                hint = f"[Context ID: {saved.context_id}]"
                 display = display.rstrip("\n") + "\n" + hint + "\n"
             else:
                 _log.warning("Context unavailable; retaining output")

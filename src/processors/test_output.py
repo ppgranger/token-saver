@@ -314,6 +314,9 @@ def _pytest_snapshot(
 
 _JEST_TOTALS = re.compile(r"Tests:\s+(.+)\b(\d+) total$")
 _VITEST_TOTALS = re.compile(r"Tests\s+(.+)\((\d+)\)$")
+_UNHANDLED = re.compile(
+    r"^(?:[⎯─]+\s+)?Unhandled (?:Errors?|Rejection|Exception)\b"
+)
 
 
 def _js_failures(
@@ -345,7 +348,7 @@ def _js_failures(
         while stop < len(lines):
             line = lines[stop]
             text = line.strip()
-            if re.match(
+            if _UNHANDLED.match(text) or re.match(
                 r"^(?:● |FAIL\s|PASS\s|Tests:|Test Suites:|Test Files\s|"
                 r"Tests\s+\d+|Snapshots:|Time:|Ran all |[⎯─]{2,})",
                 text,
@@ -800,8 +803,16 @@ class TestOutputProcessor(base.Processor):
         failure_buffer: list[str] = []
         consecutive_blanks = 0
 
-        for line in lines:
+        for index, line in enumerate(lines):
             stripped = line.strip()
+
+            # Unhandled failures are separate from test failures and can be
+            # emitted even when no parseable summary or test ID is available.
+            if _UNHANDLED.match(stripped):
+                result.extend(self._truncate_traceback(failure_buffer))
+                failure_buffer = []
+                result.extend(lines[index:])
+                break
 
             # Capture failure blocks
             if re.search(r"\bFAIL\b", line) and not re.match(

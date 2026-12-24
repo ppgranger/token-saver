@@ -24,16 +24,22 @@ from src.processors import utils
 
 # Match a displayed path with a suffix or a following line number. Keep drive
 # letters, embedded spaces and extensionless files such as bin/token-saver.
-_PATH = re.compile(r"^((?:[A-Za-z]:[\\/])?(?:[^:]+\.\w+|[^:]+(?=:\d+:))):")
+_PATH = re.compile(
+    r"^((?:[A-Za-z]:[\\/])?(?:[^:]+\.\w+|[^:]+(?=:\d+:)|(?=[^:]*[\\/])[^:]+)):"
+)
 _LOCATION = re.compile(r"^(?:\d+:){1,2}")
 _DEFINITION = re.compile(
     r"^(?:(?:export|default|public|protected|private|internal|static|abstract"
     r"|async|override|final|pub|unsafe|open|declare)\s+)*"
     r"(?:(?:def|class|interface|struct|enum|trait|fn|func|function|fun)\b"
     r"|(?:const|let|var)\s+[\w$]+\s*=\s*(?:async\s+)?"
-    r"(?:function\b|(?:\([^)]*\)|[\w$]+)\s*=>)"
+    r"(?:function\b|(?:<[^();]+>\s*)?(?:\([^)]*\)|[\w$]+)"
+    r"\s*(?::[^{};=]+)?=>)"
+    r"|(?:async|public|private|protected|static|override)\s+"
+    r"[\w$]+(?:<[^();]+>)?\s*\([^)]*$"
     r"|(?!(?:if|while|for|switch|catch|with)\b)"
-    r"(?:[\w.$<>\[\]]+\s+)?[\w$]+\s*\([^)]*\)\s*(?::[^{};]+)?\{)"
+    r"(?:[\w.$<>\[\]]+\s+)?[\w$]+(?:<[^();]+>)?\s*"
+    r"\([^)]*\)\s*(?:\{|:[^{};]+[;{]))"
 )
 
 
@@ -67,6 +73,10 @@ class SearchProcessor(base.Processor):
         clean = generic.ANSI_RE.sub("", output)
         return delta_redaction.sanitize(clean) != clean
 
+    def mask_fallback(self, output: str) -> str:
+        """Mask assignments even in short or partially failed searches."""
+        return delta_redaction.sanitize(generic.ANSI_RE.sub("", output))
+
     def process(self, command: str, output: str) -> str:
         """Show likely definitions with full locations before other matches.
 
@@ -80,7 +90,7 @@ class SearchProcessor(base.Processor):
         Returns:
             Compressed text, or the input when no safe reduction is available.
         """
-        output = delta_redaction.sanitize(generic.ANSI_RE.sub("", output))
+        output = self.mask_fallback(output)
         if not output.strip():
             return output
 

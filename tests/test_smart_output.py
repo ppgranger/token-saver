@@ -68,6 +68,28 @@ def test_smart_search_single_file_and_color(compressor):
     assert "more matches" in result
 
 
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "src/auth.ts:88:  async foo<T>(data: T): Promise<T> {",
+        "src/auth.ts:88:  public async foo(",
+        "src/auth.ts:88:export const foo = async (x: string): Promise<X> => {",
+        "src/auth.ts:88:  foo(data: User): Promise<Result> {",
+        "src/auth.ts:88:  foo(data: User): Promise<Result>;",
+        "bin/auth:def foo():",
+    ],
+)
+def test_search_keeps_typescript_and_extensionless_definitions(
+    compressor, definition
+):
+    refs = [f"src/auth.ts:{i}:  foo(data)" for i in range(50)]
+    refs.extend(["bin/auth:foo(data)"] * 50)
+    raw = "\n".join([*refs, definition])
+    result, _, changed = compressor.compress("rg foo", raw)
+    assert changed
+    assert result.index(definition) < result.index("foo(data)")
+
+
 def test_search_ratio_gate_keeps_definition_in_the_middle(compressor):
     config._config["min_compression_ratio"] = 0.9
     # Leave enough definitions for a generic pass to beat the size gate and
@@ -106,6 +128,8 @@ def _entry(i, *, service="api", status=502, message="Échec du proxy"):
         "gcloud run jobs logs read svc",
         "gcloud --project=my-project run logs read svc",
         "gcloud --project demo alpha logging read",
+        "gcloud --account user@example.invalid logging read",
+        "gcloud --verbosity=info logging read",
         "stern svc --output raw",
         "kubetail svc",
     ],
@@ -192,6 +216,113 @@ def test_http_status_is_actionable_without_an_error_level(compressor):
     assert changed
     for field in ("status=502", "trace-502", "HTTP 404", "r1"):
         assert field in result
+
+
+def test_aliases_and_nested_fields_cannot_hide_incidents(compressor):
+    records = [{"severity": "INFO", "message": "routine check"}] * 30
+    records.extend(
+        [
+            {
+                "severity": "INFO",
+                "message": "outer message",
+                "jsonPayload": {
+                    "level": "ERROR",
+                    "message": "database unavailable",
+                    "trace_id": "tr-599",
+                },
+            },
+            {
+                "level": "info",
+                "message": "request completed",
+                "status": "ok",
+                "statusCode": 502,
+                "trace": "tr-502",
+            },
+            {
+                "httpRequest": {"status": 200, "requestMethod": "GET"},
+                "jsonPayload": {
+                    "httpRequest": {"status": 504, "requestUrl": "/health"}
+                },
+                "trace": "tr-504",
+            },
+            {
+                "severity": "ERROR",
+                "message": "operation aborted",
+                "status": "bad",
+                "statusCode": 502,
+                "errorCode": "ECONNRESET",
+                "jsonPayload": {
+                    "message": "disk capacity exceeded",
+                    "stackTrace": "src/auth.py:172",
+                },
+            },
+        ]
+    )
+    raw = "\n".join(map(json.dumps, records))
+    result, _, changed = compressor.compress("gcloud logging read", raw)
+    assert changed
+    assert "Errors (4)" in result
+    assert "[ERROR] outer message | database unavailable" in result
+    assert "tr-599" in result
+    assert "status=502 status=ok request completed trace=tr-502" in result
+    assert "status=504 status=200 GET /health trace=tr-504" in result
+    assert "status=502 status=bad code=ECONNRESET" in result
+    assert "operation aborted | disk capacity exceeded" in result
+    assert "stackTrace=src/auth.py:172" in result
+
+
+def test_entries_envelope_and_diagnostic_prefix_retain_failures(compressor):
+    raw = json.dumps(
+        {
+            "severity": "ERROR",
+            "message": "credentials rejected",
+            "trace": "unique-trace",
+            "entries": [{"level": "INFO", "message": "child"}] * 50,
+        }
+    )
+    result, _, _ = compressor.compress("gcloud logging read", raw)
+    assert result == raw
+    warnings = [
+        'ERROR: {"severity":"INFO","message":"cannot fetch more"}',
+        'HTTP 502 {"severity":"INFO","message":"upstream unavailable"}',
+        'trace_id=tr-555 {"severity":"INFO","message":"retry pending"}',
+    ]
+    mixed = '{"level":"info","message":"routine check"}\n' * 40
+    mixed += "\n".join(warnings)
+    result, _, changed = compressor.compress("stern api", mixed)
+    assert changed
+    for warning in warnings:
+        assert warning in result
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_counts_and_durations_are_not_http_statuses(compressor, as_json):
+    line = "processed 500 items in 400 ms"
+    if as_json:
+        line = json.dumps({"level": "info", "message": line})
+    else:
+        line = "2026-03-20T14:00:00Z INFO " + line
+    result, _, _ = compressor.compress("stern api", (line + "\n") * 60)
+    assert "Errors (" not in result
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["docker logs api", "docker compose logs api", "kubectl logs api"],
+)
+def test_plain_container_incident_survives_head_tail_sampling(
+    compressor, command
+):
+    raw = (
+        "2026-03-20T14:00:00Z INFO request accepted\n" * 28
+        + "2026-03-20T14:30:01Z HTTP 502 trace_id=unique-trace\n"
+        + "2026-03-20T14:59:59Z INFO request accepted\n" * 32
+    )
+    result, _, changed = compressor.compress(command, raw)
+    assert changed
+    assert "HTTP 502" in result
+    assert "trace_id=unique-trace" in result
+    assert "2026-03-20T14:30:01Z" in result
 
 
 def test_plain_cloud_run_logs_keep_trace_ids_and_time_range(compressor):
@@ -344,3 +475,59 @@ def test_only_log_commands_opt_in_to_masking_and_size_protection(
     assert instance.preserve_output(logs, plain)
     assert not instance.preserve_output(other, plain)
     assert not instance.redacted_secrets(other, plain)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["rg API_KEY", "docker logs svc", "kubectl logs svc", "stern svc"],
+)
+def test_short_output_still_masks_credentials(command, compressor):
+    config._config["min_input_length"] = 500
+    raw = 'API_KEY="mock-sensitive"'
+    result, _, _ = compressor.compress(command, raw)
+    assert "mock-sensitive" not in result
+    assert "***" in result
+
+
+@pytest.mark.parametrize("as_envelope", [False, True])
+def test_select_trace_filters_cloud_records_and_nested_aliases(as_envelope):
+    records = [
+        _entry(0),
+        _entry(1),
+        {"jsonPayload": {"traceId": "trace-00", "message": "retry"}},
+        {"message": "ordinary text trace-00"},
+        {"trace": "trace-001"},
+    ]
+    text = json.dumps(
+        {"entries": records} if as_envelope else records, indent=2
+    )
+    selected = structured_log.select_trace(text, "trace-00")
+    assert json.loads(selected) == [records[0], records[2]]
+    full_name = structured_log.select_trace(text, records[0]["trace"])
+    assert json.loads(full_name) == [records[0]]
+    assert not structured_log.select_trace(text, "TRACE-00")
+    assert not structured_log.select_trace(text, "")
+
+
+def test_select_trace_preserves_matching_prefixes_and_mixed_text():
+    lines = [
+        '{"message":"request received", "trace_id":"tr-1"}\r\n',
+        'web-1  | {"jsonPayload":{"trace":"tr-1"}}\n',
+        'pod api {"message":"retry trace_id=tr-1"}\n',
+        '2026-03-20T14:30:01Z HTTP 502 trace_id="tr-1"\n',
+        '[web] trace.id=tr-1 {"message":"retry queued"}\n',
+        "2026-03-20T14:30:02Z HTTP 502 trace_id=tr-10\n",
+        'pod api {"message":"references tr-1", "trace_id":"tr-10"}\n',
+        "not-a-trace=tr-1\n",
+    ]
+    raw = "".join(lines)
+    assert structured_log.select_trace(raw, "tr-1") == "".join(lines[:5])
+    assert not structured_log.select_trace(raw, "tr")
+    assert not structured_log.select_trace(raw, "missing")
+
+
+def test_select_trace_keeps_details_and_masks_sensitive_fields():
+    raw = '{"trace_id":"tr-1","password":"mock-sensitive","code":502}'
+    selected = structured_log.select_trace(raw, "tr-1")
+    assert "mock-sensitive" not in selected
+    assert json.loads(selected)["code"] == 502

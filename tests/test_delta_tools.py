@@ -14,6 +14,7 @@
 
 import dataclasses
 import json
+from unittest import mock
 
 import pytest
 
@@ -22,6 +23,7 @@ from src import core
 from src import delta
 from src import diagnostics
 from src import engine
+from src import recall
 
 _JEST = """FAIL  tests/auth.test.js
   ● authenticate \u203a rejects requests
@@ -292,3 +294,92 @@ def test_only_detailed_plan_and_compiler_accept_status_two(compressor):
     payload = json.loads(json.dumps(dataclasses.asdict(snapshot)))
     with pytest.raises(ValueError, match="exit status"):
         delta.restore(dict(payload, schema=1, exit_code=2))
+
+
+def _process(compressor, command, capture, status):
+    ordinary = core.compress(
+        command, capture, engine=compressor, exit_code=status
+    )
+    return delta.apply(
+        command,
+        capture,
+        ordinary,
+        engine=compressor,
+        exit_code=status,
+        session_id="integration",
+    ).compressed
+
+
+def test_clean_branch_status_resets_the_comparison(compressor):
+    command = "git status --short --branch"
+    clean = "## main...origin/main\n"
+    dirty = clean + "?? new.txt\n"
+    _process(compressor, command, dirty, 0)
+    _process(compressor, command, clean, 0)
+    with delta.open_store() as store:
+        _, payload = store.latest(delta._scope(command, "integration", "git"))
+    previous, _ = delta.restore(payload)
+    assert previous.diagnostics == ()
+    assert previous.context == clean
+    current = compressor.diagnostics(command, dirty, exit_code=0)
+    assert diagnostics.compare(current, previous)[0].status == "NEW"
+
+
+@pytest.mark.parametrize("heading", ["⎯⎯ Unhandled Errors ⎯⎯\n", ""])
+def test_failed_test_repeat_cannot_hide_new_errors_outside_test(
+    compressor, heading
+):
+    command = "vitest run"
+    _process(compressor, command, _VITEST, 1)
+    failure = "Error: database not available\n    at openDb (/service.ts:2)\n"
+    capture = _VITEST + "\n\n" + heading + failure + "API_KEY=synthetic\n"
+    with mock.patch.object(delta, "open_store", side_effect=OSError):
+        fallback = _process(compressor, command, capture, 1)
+    for output in (fallback, _process(compressor, command, capture, 1)):
+        assert "database not available" in output
+        assert "openDb (/service.ts:2)" in output
+        assert "synthetic" not in output
+
+
+def test_terraform_heredoc_never_reaches_display_or_database(
+    compressor, tmp_path
+):
+    command = "terraform plan"
+    capture = _TERRAFORM.replace(
+        'content = "valid" -> "expired"',
+        "password = <<-EOT\n        synthetic-first\n"
+        "        synthetic-second\n      EOT",
+    )
+    displayed = _process(compressor, command, capture, 0)
+    assert "synthetic" not in displayed
+    assert "Plan: 0 to add" in displayed
+    with delta.open_store() as store:
+        _, payload = store.latest(
+            delta._scope(command, "integration", "terraform")
+        )
+    assert "synthetic" not in json.dumps(payload)
+    assert payload["diagnostics"][0]["identifier"] == "local_file.auth"
+    with mock.patch.object(delta, "open_store", side_effect=OSError):
+        assert "synthetic" not in _process(compressor, command, capture, 0)
+    assert (
+        b"synthetic"
+        not in (tmp_path / "data" / "delta" / "snapshots.sqlite3").read_bytes()
+    )
+
+
+def test_recall_persists_only_masked_search_assignments(compressor, tmp_path):
+    capture = (
+        'src/secret.py:API_KEY="synthetic-key"\n'
+        'src/secret.yaml:12:token: "synthetic-token"\n'
+        'a.py:17:token: Optional[str] = "synthetic-a" "synthetic-b"\n'
+    )
+    shown, _, _ = compressor.compress("rg token", capture)
+    assert "synthetic" not in shown
+    context_id = recall.remember(capture, shown)
+    assert context_id
+    assert recall.read(context_id, full=True) == shown + "\n"
+    assert "src/secret.yaml:12:token:" in shown
+    assert (
+        b"synthetic"
+        not in (tmp_path / "data" / "recall" / "snapshots.sqlite3").read_bytes()
+    )

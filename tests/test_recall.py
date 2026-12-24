@@ -278,11 +278,11 @@ def test_windows_matching_and_multiline_masking():
     assert recall.read(context_id, lines=(2, 2)) == "***\n"
 
 
-def _wrap(monkeypatch, capsys, *args):
+def _wrap(monkeypatch, capsys, *args, capture=None):
     monkeypatch.setattr(sys, "argv", ["wrap.py", *args, "rg -n login"])
     with (
         mock.patch.object(
-            wrap, "_run_command", return_value=(_hits(), "", 0)
+            wrap, "_run_command", return_value=(capture or _hits(), "", 0)
         ) as execute,
         mock.patch.object(core, "record_saving"),
         pytest.raises(SystemExit) as done,
@@ -291,6 +291,23 @@ def _wrap(monkeypatch, capsys, *args):
     assert execute.call_count == 1
     assert done.value.code == 0
     return capsys.readouterr().out
+
+
+def test_wrapper_reuses_only_live_output_in_the_same_session(
+    monkeypatch, capsys
+):
+    monkeypatch.setenv("TOKEN_SAVER_RECALL_ENABLED", "true")
+    monkeypatch.setenv("TOKEN_SAVER_SESSION", "fix-login")
+    config.reload()
+    capture = _hits().split("src/private.py")[0]
+    original = _wrap(monkeypatch, capsys, capture=capture)
+    match = re.search(r"Context ID: ([0-9a-f]{32})", original)
+    assert match
+    repeated = _wrap(monkeypatch, capsys, capture=capture)
+    assert repeated.strip() == f"[Unchanged, token-saver show {match[1]}]"
+    assert recall.read(match[1], full=True) == capture
+    monkeypatch.setenv("TOKEN_SAVER_SESSION", "other")
+    assert "Unchanged" not in _wrap(monkeypatch, capsys, capture=capture)
 
 
 def test_wrapper_automatically_retains_only_when_enabled(monkeypatch, capsys):
@@ -325,3 +342,217 @@ def test_mismatch_never_replaces_protected_hits_with_generic_truncation():
             False,
         )
     assert compressor.last_event["is_mismatch"]
+
+
+@pytest.mark.parametrize(("status", "threshold"), [(1, 1), (0, 1024)])
+def test_environment_masking_precedes_failure_and_threshold(
+    tmp_path, status, threshold
+):
+    (tmp_path / ".token-saver.json").write_text(
+        json.dumps({"min_input_length": threshold}), encoding="utf-8"
+    )
+    result = _run(
+        "compress",
+        "env",
+        "--exit-code",
+        str(status),
+        "--remember",
+        "--format",
+        "json",
+        capture="DEPLOY_KEY=synthetic-deploy\n",
+    )
+    report = json.loads(result.stdout)
+    assert "synthetic-deploy" not in result.stdout + result.stderr
+    assert "***" in report["output"]
+    assert report["context_id"] is None
+    assert not (tmp_path / "data/recall").exists()
+
+
+def test_mask_failing_search_preserves_errors():
+    capture = "src/auth.py:10:API_KEY=synthetic-key\nrg: Permission denied\n"
+    for args in [(), ("--remember",)]:
+        result = _run(
+            "compress", "rg API_KEY", "--exit-code", "2", *args, capture=capture
+        )
+        assert "synthetic-key" not in result.stdout + result.stderr
+        assert "Permission denied" in result.stdout
+        if args and "Context ID" in result.stderr:
+            full = _run("show", result.stderr.split()[-1], "--full")
+            assert "synthetic-key" not in full.stdout
+            assert "Permission denied" in full.stdout
+
+
+def test_recall_uses_physical_source_lines(tmp_path):
+    path = tmp_path / "unicode.py"
+    path.write_text(
+        'note = "x\u2028y"\ndef go():\n    return 7\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    result = _run("outline", str(path), "--remember")
+    assert "L2-3 def go" in result.stdout
+    key = result.stderr.split()[-1]
+    expected = "def go():\n    return 7\n"
+    assert _run("outline", str(path), "--lines", "2:3").stdout == expected
+    assert _run("show", key, "--lines", "2:3").stdout == expected
+    assert _run("show", key, "--symbol", "go").stdout == expected
+
+
+def test_recall_declines_same_length_truncation(monkeypatch, capsys):
+    capture = "".join(f"{n}:needle demo row {n}\n" for n in range(1, 151))
+    monkeypatch.setenv("TOKEN_SAVER_RECALL_ENABLED", "true")
+    monkeypatch.setenv("TOKEN_SAVER_MAX_OUTPUT_BYTES", "3325")
+    config.reload()
+    assert len(wrap._cap_output(capture)) == len(capture) == 3384
+    monkeypatch.setattr(sys, "argv", ["wrap.py", "grep -n needle demo.py"])
+    with (
+        mock.patch.object(wrap, "_run_command", return_value=(capture, "", 0)),
+        mock.patch.object(core, "record_saving"),
+        pytest.raises(SystemExit) as done,
+    ):
+        wrap.main()
+    assert done.value.code == 0
+    assert "Context ID" not in capsys.readouterr().out
+
+
+def _patch(index):
+    path = f"src/api{index}.py"
+    return (
+        f"diff --git a/{path} b/{path}\n"
+        "index 12345ab..bde3456 100644\n"
+        f"--- a/{path}\n+++ b/{path}\n@@ -1,50 +1,50 @@\n"
+        + "".join(f"-value{j} = {j}\n" for j in range(50))
+        + "".join(f"+value{j} = {j + 1}\n" for j in range(50))
+    )
+
+
+def test_progressive_budget_including_one_retrieved_patch():
+    capture = "".join(_patch(i) for i in range(24))
+    result = _run(
+        "compress",
+        "git diff",
+        "--budget",
+        "600",
+        "--remember",
+        "--format",
+        "json",
+        capture=capture,
+    )
+    report = json.loads(result.stdout)
+    assert report["budget"] == 600
+    assert not report["budget_exceeded"]
+    assert "src/api23.py +50 -50" in report["output"]
+    assert "value49" not in report["output"]
+    key = report["context_id"]
+    assert _run("show", key).stdout == report["output"]
+    patch = _run("show", key, "--file", "src/api0.py")
+    assert patch.stdout == _patch(0)
+    assert report["compressed_tokens"] + (len(patch.stdout) + 3) // 4 <= 600
+    assert _run("show", key, "--full").stdout == capture
+
+
+def test_budget_does_not_depend_on_an_unavailable_record(tmp_path, monkeypatch):
+    denied = tmp_path / "unavailable"
+    denied.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv("TOKEN_SAVER_DB_DIR", str(denied))
+    result = _run(
+        "compress",
+        "git diff",
+        "--remember",
+        "--budget",
+        "40",
+        "--format",
+        "json",
+        capture=_patch(1),
+    )
+    report = json.loads(result.stdout)
+    assert report["context_id"] is None
+    assert "value" in report["output"]
+    assert report["budget_exceeded"]
+
+
+def test_stateless_budget_keeps_failures_and_rechecks_quality(tmp_path):
+    data = "".join(f"normal record {i}\n" for i in range(45))
+    data += "ERROR: rejected at path.py:38\nreference 44\n"
+    result = _run(
+        "compress",
+        "cat notes",
+        "--budget",
+        "30",
+        "--preserve",
+        "reference 44",
+        "--max-tokens",
+        "10",
+        "--format",
+        "json",
+        capture=data,
+    )
+    report = json.loads(result.stdout)
+    assert result.returncode == 1
+    assert report["violations"] == ["max_tokens"]
+    assert "ERROR: rejected" in report["output"]
+    assert "reference 44" in report["output"]
+    assert report["compressed_tokens"] <= 30
+    assert not (tmp_path / "data/recall").exists()
+    failed = _run(
+        "compress",
+        "cat notes",
+        "--budget",
+        "2",
+        "--exit-code",
+        "1",
+        "--format",
+        "json",
+        capture=data,
+    )
+    assert json.loads(failed.stdout)["budget_exceeded"]
+    assert "ERROR: rejected" in failed.stdout
+
+
+def test_session_memory_only_reuses_live_matching_success(tmp_path):
+    def run(session="review", label="rg -n login", body=None, *args):
+        return json.loads(
+            _run(
+                "compress",
+                label,
+                "--session",
+                session,
+                "--format",
+                "json",
+                *args,
+                capture=body or _hits().split("src/private.py")[0],
+            ).stdout
+        )
+
+    first = run()
+    repeated = run()
+    assert repeated["reused"]
+    assert repeated["context_id"] == first["context_id"]
+    assert first["context_id"] in repeated["output"]
+    assert _run("show", first["context_id"]).stdout == first["output"]
+    assert not run(session="other")["reused"]
+    assert not run(label="grep login")["reused"]
+    assert not run(body=_hits().replace("user199", "user000"))["reused"]
+    assert not run()["reused"]
+    assert not run("review", "rg -n login", None, "--exit-code", "1")["reused"]
+    assert not run("review", "rg -n login", None, "--exit-code", "1")["reused"]
+    assert _run("recall", "clear").returncode == 0
+    assert not run()["reused"]
+    assert (
+        b"rg -n login"
+        not in (tmp_path / "data/recall/snapshots.sqlite3").read_bytes()
+    )
+
+
+def test_retrieve_one_exact_trace():
+    lines = (
+        '{"severity":"ERROR","trace":"t42","message":"specific"}\n'
+        '{"severity":"ERROR","trace":"t420","message":"other"}\n'
+    )
+    result = _run("compress", "stern api", "--remember", capture=lines)
+    key = result.stderr.split()[-1]
+    assert (
+        _run("show", key, "--trace", "t42").stdout == lines.splitlines(True)[0]
+    )
+    assert _run("show", key, "--trace", "t").returncode == 1
+    assert _run("show", key, "--trace", "t42", "--full").returncode == 2

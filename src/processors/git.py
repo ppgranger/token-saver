@@ -169,7 +169,11 @@ class GitProcessor(base.Processor):
             blocks = _git_status_blocks(lines)
         else:
             return None
-        if blocks is None or (not blocks and (lines or exit_code != 0)):
+        if blocks is None or (not blocks and exit_code != 0):
+            return None
+        # A clean short status with --branch still prints its branch header.
+        # Store that empty inventory so a later reappearance is NEW.
+        if not blocks and lines and (args[0] != "status" or len(lines) != 1):
             return None
         return diagnostic_blocks.snapshot(
             "git", lines, blocks, summary=f"{len(blocks)} file(s) in {args[0]}"

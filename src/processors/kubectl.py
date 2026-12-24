@@ -79,6 +79,10 @@ class KubectlProcessor(base.Processor):
         logs = self._get_subcmd(command) == "logs"
         return logs and structured_log.masks_credentials(output)
 
+    def mask_fallback(self, output: str) -> str:
+        """Retain complete masked logs when a threshold prevents grouping."""
+        return structured_log.mask_log(output)
+
     def process(self, command: str, output: str) -> str:
         """Compress captured output according to this processor's rules.
 

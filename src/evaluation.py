@@ -186,6 +186,37 @@ def evaluate(
     compressed, processor, changed = engine.compress(
         command, prepared, exit_code=exit_code
     )
+    return measure(
+        output,
+        compressed,
+        processor,
+        changed or prepared != output,
+        policy,
+        chars_per_token,
+    )
+
+
+def measure(
+    output: str,
+    compressed: str,
+    processor: str,
+    changed: bool,
+    policy: QualityPolicy,
+    chars_per_token: float,
+) -> Evaluation:
+    """Check the final displayed text after choosing a preview or a reference.
+
+    Args:
+        output: Original unmodified text.
+        compressed: Final masked output.
+        processor: Name selected during routing.
+        changed: Whether the transformation was accepted.
+        policy: Budget checks and required strings.
+        chars_per_token: Validated positive estimate ratio.
+
+    Returns:
+        An evaluation with measurements and checks on the actual response.
+    """
     original_tokens = math.ceil(len(output) / chars_per_token)
     compressed_tokens = math.ceil(len(compressed) / chars_per_token)
     savings = (
@@ -207,7 +238,7 @@ def evaluate(
     return Evaluation(
         compressed,
         processor,
-        changed or prepared != output,
+        changed,
         len(output),
         original_tokens,
         compressed_tokens,

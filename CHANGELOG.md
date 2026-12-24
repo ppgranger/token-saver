@@ -19,8 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Context Recall saves a masked local preview and full capture on request.
   Use `compress --remember`, `show ID` with file or line filters, and
   `recall clear`. Automatic wrapper capture is disabled by default.
-- `outline` lists Python imports, signatures and source ranges without
-  executing code. Request a symbol or inclusive line range for a closer look.
+- `compress --budget N` adapts previews while reporting soft overruns.
+  Reopen a saved diff by file and line, filter logs by trace or request ID
+  and select a saved definition by symbol.
+- `outline` indexes Python syntax trees and common JavaScript, TypeScript,
+  Go, Java and Rust declarations without executing code.
+- `changes` correlates captured diagnostics with edited lines, optional
+  earlier observations and saved source symbols.
+- Explicit sessions can reuse matching results and share saved contexts
+  with local read-only MCP clients via `mcp --session NAME`.
 - Delta compares supported Jest, Vitest, ESLint, TypeScript, Terraform,
   OpenTofu and Git output alongside pytest and Ruff.
 - Repeat `compress --preserve TEXT` to enforce literal preservation checks
@@ -28,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Mask short and failing environment output, credentials in search results,
+  annotated and adjacent Python literals and multiline Terraform values.
+  Skip truncated wrapper captures even when the marker fills the gap.
+- Handle competing log severities, HTTP failures in plain container logs,
+  global gcloud flags, typed methods, independent Vitest errors and clean
+  Git branch status. Count physical source lines consistently.
 - Search and incident summaries can opt out of generic truncation when they
   miss a size threshold. Masking handles colored output, signed Git lines
   and both sides of quoted Terraform credential changes.

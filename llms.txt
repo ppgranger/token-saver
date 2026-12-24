@@ -21,7 +21,7 @@
 - [Compression quality gates](https://ppgranger.github.io/token-saver/quality-gates/): Offline compression and replay checks for saved logs, token budgets, and required diagnostics.
 - [Architecture](https://ppgranger.github.io/token-saver/architecture/): Component responsibilities and extension points for contributors.
 - [Delta](https://ppgranger.github.io/token-saver/delta/): Compare test, lint, build, infrastructure and Git diagnostics with opt-in history.
-- [Context Recall and Code Outline](https://ppgranger.github.io/token-saver/context/): Inspect Python signatures or symbols and retrieve saved output by file or line.
+- [Context Recall and Code Outline](https://ppgranger.github.io/token-saver/context/): Explore six languages, select saved diffs, traces and symbols, correlate diagnostic locations and share captures through read-only MCP.
 
 - [Codex setup](https://ppgranger.github.io/token-saver/codex/): Opt-in shell wrapper and AGENTS.md instructions for Codex.
 - [Optional Markdown workflow](https://ppgranger.github.io/token-saver/markdown-workflow/): A disposable-file Texio evaluation alongside targeted reads and output compression.

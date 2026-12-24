@@ -34,8 +34,11 @@ if TYPE_CHECKING:
 # CloudCliProcessor uses this same expression to leave log reads to us. Avoid
 # matching a command whose filter or arguments happen to mention a log reader.
 GCLOUD_READ = (
-    r"gcloud\s+(?:(?:--(?:project|configuration|format|region)(?:=|\s+)\S+"
-    r"|--quiet|alpha|beta)\s+)*(?:logging\s+read"
+    r"gcloud\s+(?:(?:--(?:project|configuration|format|region|account|"
+    r"verbosity|impersonate-service-account|billing-project|flags-file)"
+    r"""(?:=|\s+)(?:'[^']*'|"[^"]*"|[^\s'"]+)"""
+    r"|--quiet|--log-http|--no-user-output-enabled|alpha|beta)\s+)*"
+    r"(?:logging\s+read"
     r"|run\s+(?:(?:services|jobs)\s+)?logs\s+read)(?=\s|$)"
 )
 _COMMAND = re.compile(rf"^(?:(?:stern|kubetail)(?=\s|$)|{GCLOUD_READ})")
@@ -76,11 +79,19 @@ _ERROR_LEVELS = {
     "emergency",
     "alert",
 }
-_STATUS_ERROR = re.compile(r"\b[45]\d\d\b")
+_STATUS_ERROR = re.compile(r"^[45]\d\d\b")
+_HTTP_ERROR = re.compile(
+    r'\b(?:HTTP(?:/[\d.]+)?"?|(?:http[._ -]?)?status(?:[._ -]?code)?'
+    r"|GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)"
+    r"(?:\s+|\s*[:=]\s*)[45]\d\d\b"
+    r"|\b(?:502 Bad Gateway|503 Service Unavailable|"
+    r"500 Internal Server Error)\b",
+    re.IGNORECASE,
+)
 _TEXT_ERROR = re.compile(r"\b(?:critical|emergency|alert)\b", re.IGNORECASE)
 _TEXT_TRACE = re.compile(
-    r"\b(?:trace(?:[._-]?id|parent)?|span[._-]?id|request[._-]?id)"
-    r"\s*[:=]\s*[^\s,;]+",
+    r"(?<![\w.-])(?:trace(?:[._-]?id|parent)?|span[._-]?id|request[._-]?id)"
+    r"""\s*[:=]\s*["']?([^\s,;"'\]}]+)["']?""",
     re.IGNORECASE,
 )
 _TEXT_TIME = re.compile(
@@ -138,14 +149,35 @@ def _mapping(value: object) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _first(records: tuple[dict, ...], keys: tuple[str, ...]) -> str:
-    """Pick the first available value, preserving non-string status codes."""
+def _values(records: tuple[dict, ...], keys: tuple[str, ...]) -> list[str]:
+    """Keep distinct aliases in order, including conflicting nested fields."""
+    values: dict[str, None] = {}
     for record in records:
         for key in keys:
             value = record.get(key)
             if value is not None and value != "":
-                return str(value)
-    return ""
+                values[str(value)] = None
+    return list(values)
+
+
+def _trace_fields(record: dict) -> list[tuple[str, str]]:
+    """Collect named correlations from the event and its logging metadata."""
+    payload = _mapping(record.get("jsonPayload"))
+    fields = (
+        record,
+        payload,
+        _mapping(record.get("labels")),
+        _mapping(_mapping(record.get("resource")).get("labels")),
+        _mapping(record.get("httpRequest")),
+        _mapping(payload.get("httpRequest")),
+    )
+    traces = []
+    for item in fields:
+        for key in _TRACE_KEYS:
+            value = item.get(key)
+            if value is not None and value != "":
+                traces.append((key, str(value)))
+    return traces
 
 
 def _event(
@@ -154,50 +186,67 @@ def _event(
 ) -> tuple[str, str, str, list[str]]:
     """Extract a level and optional incident signature from a single entry."""
     payload = _mapping(record.get("jsonPayload"))
-    request = _mapping(record.get("httpRequest") or payload.get("httpRequest"))
+    requests = (
+        _mapping(record.get("httpRequest")),
+        _mapping(payload.get("httpRequest")),
+    )
     labels = _mapping(_mapping(record.get("resource")).get("labels"))
     fields = (record, payload, _mapping(record.get("labels")))
-    level = _first(fields, _LEVEL_KEYS).strip().lower()
-    message = _first(fields, _MESSAGE_KEYS)
-    status = _first((request, *fields), _STATUS_KEYS)
+    levels = [v.strip().lower() for v in _values(fields, _LEVEL_KEYS)]
+    level = next((v for v in levels if v in _ERROR_LEVELS), "")
+    if not level and levels:
+        level = levels[0]
+    message = " | ".join(_values(fields, _MESSAGE_KEYS))
+    statuses = _values((*requests, *fields), _STATUS_KEYS)
+    codes = _values(fields, ("code", "errorCode", "error_code"))
+    # A generic status such as "ok" must never hide statusCode=502.
+    status = next((s for s in statuses if _STATUS_ERROR.match(s)), "")
+    if not status and statuses:
+        status = statuses[0]
     details = []
-    for item in fields:
-        for key in ("error", "exception", "stack", "stacktrace", "stack_trace"):
+    for key in (
+        "error",
+        "exception",
+        "stack",
+        "stacktrace",
+        "stack_trace",
+        "stackTrace",
+    ):
+        for item in fields:
             if item.get(key):
                 details.append(f"{key}={item[key]}")
     if not (
         level in _ERROR_LEVELS
         or details
         or critical.is_critical(message)
-        or _STATUS_ERROR.search(status)
-        or _STATUS_ERROR.search(message)
+        or _STATUS_ERROR.match(status)
+        or any(critical.is_critical(value) for value in statuses)
+        or _HTTP_ERROR.search(message)
+        or _TEXT_ERROR.search(message)
+        or any(critical.is_critical(code) for code in codes)
     ):
         return level or "unknown", "", "", []
 
-    service = (
-        _first(
-            (*fields, labels), ("service", "service_name", "serviceName", "app")
-        )
-        or prefix
+    services = _values(
+        (*fields, labels), ("service", "service_name", "serviceName", "app")
     )
-    timestamp = _first(fields, _TIMESTAMP_KEYS)
-    traces = []
-    for item in (*fields, request, labels):
-        for key in _TRACE_KEYS:
-            if item.get(key):
-                traces.append(f"{key}={item[key]}")
-    traces.extend(_TEXT_TRACE.findall(message))
+    service = ",".join(services) or prefix
+    times = _values(fields, _TIMESTAMP_KEYS)
+    timestamp = times[0] if times else ""
+    traces = [f"{key}={value}" for key, value in _trace_fields(record)]
+    traces.extend(match[0] for match in _TEXT_TRACE.finditer(message))
     signature = [f"[{(level or 'error').upper()}]"]
     if service:
         signature.append(f"service={service}")
     if status:
         signature.append(f"status={status}")
-    code = _first(fields, ("code",))
-    if code and code != status:
-        signature.append(f"code={code}")
-    for key in ("requestMethod", "requestUrl"):
-        if request.get(key):
-            signature.append(str(request[key]))
+    for other in statuses:
+        if other != status and other not in codes:
+            signature.append(f"status={other}")
+    for code in codes:
+        if code != status:
+            signature.append(f"code={code}")
+    signature.extend(_values(requests, ("requestMethod", "requestUrl")))
     if message:
         signature.append(_TEXT_TRACE.sub("", message).strip())
     signature.extend(details)
@@ -207,17 +256,103 @@ def _event(
     return level or "error", " ".join(signature).strip(), timestamp, traces
 
 
+def _decode(text: str) -> object:
+    """Decode a possible JSON entry without rejecting neighboring text."""
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _matches_trace(value: str, trace: str) -> bool:
+    """Compare exact IDs, including the ID in a Cloud Trace resource name."""
+    if value == trace:
+        return True
+    resource = re.fullmatch(r"projects/[^/]+/traces/([^/]+)", value)
+    return bool(resource and resource[1] == trace)
+
+
+def _matching_record(record: dict, trace: str) -> bool:
+    """Match only named correlation fields or explicit tags in log messages."""
+    for _, value in _trace_fields(record):
+        if _matches_trace(value, trace):
+            return True
+    fields = (
+        record,
+        _mapping(record.get("jsonPayload")),
+        _mapping(record.get("labels")),
+    )
+    for message in _values(fields, _MESSAGE_KEYS):
+        if any(
+            _matches_trace(m[1], trace) for m in _TEXT_TRACE.finditer(message)
+        ):
+            return True
+    return False
+
+
+def select_trace(text: str, trace: str) -> str:
+    """Filter captured logs by an exact named trace, span or request ID.
+
+    Args:
+        text: Captured JSON array, JSON Lines, prefixed entries or plain logs.
+        trace: Case-sensitive identifier. A Cloud Trace resource accepts its
+            complete name or the final identifier after the traces segment.
+
+    Returns:
+        A filtered JSON array for array inputs or entries envelopes. Other
+        inputs retain matching lines with their original prefixes and endings.
+        Recognized credentials are masked before filtering. An empty string
+        indicates no matching entry.
+    """
+    if not trace:
+        return ""
+    safe = mask_log(text)
+    document = _decode(safe)
+    if isinstance(document, dict):
+        if _matching_record(document, trace):
+            return safe
+        document = document.get("entries")
+    if isinstance(document, list):
+        selected = [
+            item
+            for item in document
+            if isinstance(item, dict) and _matching_record(item, trace)
+        ]
+        if not selected:
+            return ""
+        try:
+            return delta_redaction.sanitize(json.dumps(selected))
+        except RecursionError:
+            return ""
+    lines = []
+    for line in safe.splitlines(keepends=True):
+        prefix, brace, remainder = line.partition("{")
+        entry = _decode(brace + remainder) if brace else None
+        if isinstance(entry, dict):
+            if _matching_record(entry, trace):
+                lines.append(line)
+                continue
+            line_tags = prefix
+        else:
+            line_tags = line
+        if any(
+            _matches_trace(m[1], trace) for m in _TEXT_TRACE.finditer(line_tags)
+        ):
+            lines.append(line)
+    return "".join(lines)
+
+
 def _parse(output: str) -> tuple[list[tuple[dict, str]], list[str]]:
     """Separate JSON entries from unclassified lines, retaining mixed output."""
     records: list[tuple[dict, str]] = []
     plain = []
     if output.lstrip().startswith(("[", "{")):
-        try:
-            document = json.loads(output)
-        except (ValueError, RecursionError):
-            document = None
+        document = _decode(output)
         if isinstance(document, dict):
-            document = document.get("entries", [document])
+            if set(document) == {"entries"}:
+                document = document["entries"]
+            else:
+                return [(document, "")], []
         if isinstance(document, list):
             if all(isinstance(item, dict) for item in document):
                 return [(item, "") for item in document], []
@@ -226,11 +361,15 @@ def _parse(output: str) -> tuple[list[tuple[dict, str]], list[str]]:
     for line in output.splitlines():
         # Stern commonly prefixes a JSON entry with its pod and container.
         prefix, brace, remainder = line.partition("{")
-        if brace and len(prefix.split()) <= 2:
-            try:
-                entry = json.loads(brace + remainder)
-            except (ValueError, RecursionError):
-                entry = None
+        if (
+            brace
+            and len(prefix.split()) <= 2
+            and not critical.is_critical(prefix)
+            and not _HTTP_ERROR.search(prefix)
+            and not _TEXT_ERROR.search(prefix)
+            and not _TEXT_TRACE.search(prefix)
+        ):
+            entry = _decode(brace + remainder)
             if isinstance(entry, dict):
                 stamp = _TEXT_TIME.match(prefix)
                 if stamp:
@@ -256,6 +395,9 @@ def _summarize(output: str, fallback: Callable[[str], str] | None) -> str:
     groups: dict[str, _Incident] = collections.defaultdict(_Incident)
     extra = []
     for record, prefix in records:
+        if "entries" in record:
+            # An envelope may have a failure and trace of its own.
+            return output
         level, signature, timestamp, traces = _event(record, prefix)
         counts[level] += 1
         if signature:
@@ -263,7 +405,14 @@ def _summarize(output: str, fallback: Callable[[str], str] | None) -> str:
         elif level == "unknown":
             extra.append(f"{prefix} {json.dumps(record, ensure_ascii=False)}")
 
-    if fallback is not None and not groups:
+    if (
+        fallback is not None
+        and not groups
+        and not any(
+            _HTTP_ERROR.search(line) or _TEXT_TRACE.search(line)
+            for line in plain
+        )
+    ):
         return fallback(output)
     if records:
         extra.extend(plain)
@@ -273,12 +422,13 @@ def _summarize(output: str, fallback: Callable[[str], str] | None) -> str:
             body = line[stamp.end() :] if stamp else line
             if (
                 critical.is_critical(body)
-                or _STATUS_ERROR.search(body)
+                or _HTTP_ERROR.search(body)
                 or _TEXT_ERROR.search(body)
             ):
                 signature = _TEXT_TRACE.sub("", body).strip()
                 groups[signature].add(
-                    stamp[1] if stamp else "", _TEXT_TRACE.findall(body)
+                    stamp[1] if stamp else "",
+                    [m[0] for m in _TEXT_TRACE.finditer(body)],
                 )
             elif not stamp or _TEXT_TRACE.search(body):
                 extra.append(line)
@@ -316,6 +466,18 @@ def masks_credentials(output: str) -> bool:
     return delta_redaction.sanitize(clean) != clean
 
 
+def mask_log(output: str) -> str:
+    """Mask recognized credentials after removing terminal formatting.
+
+    Args:
+        output: Log stream before record parsing or truncation.
+
+    Returns:
+        The complete stream with recognized credentials masked.
+    """
+    return delta_redaction.sanitize(generic.ANSI_RE.sub("", output))
+
+
 def summarize(
     output: str, *, fallback: Callable[[str], str] | None = None
 ) -> str:
@@ -330,7 +492,7 @@ def summarize(
     Returns:
         The shorter summary or the sanitized capture.
     """
-    safe = delta_redaction.sanitize(generic.ANSI_RE.sub("", output))
+    safe = mask_log(output)
     if not safe.strip():
         return safe
     try:
@@ -370,6 +532,10 @@ class StructuredLogProcessor(base.Processor):
     def redacted_secrets(self, command: str, output: str) -> bool:
         """Report whether recognized log credentials require a safe fallback."""
         return masks_credentials(output)
+
+    def mask_fallback(self, output: str) -> str:
+        """Retain complete masked logs when a threshold prevents grouping."""
+        return mask_log(output)
 
     def process(self, command: str, output: str) -> str:
         """Retain recognized error signatures, time ranges and trace IDs.

@@ -32,6 +32,7 @@ from src import delta_redaction
 from src import delta_store
 from src import diagnostics
 from src import shell_syntax
+from src.processors import critical
 
 if TYPE_CHECKING:
     from src import core
@@ -267,6 +268,19 @@ def apply(
         snapshot = engine.diagnostics(command, sanitized, exit_code=exit_code)
         if snapshot is None:
             return safe_fallback
+        # A new failure can appear outside a tool's named diagnostics (for
+        # example, an unhandled rejection after the Vitest report). A shorter
+        # ordinary result may omit it even when every named test is unchanged.
+        # Use the sanitized capture as the fallback, including on store errors.
+        if critical.missing_critical(
+            snapshot.context, safe_fallback.compressed
+        ):
+            safe_fallback = safe_fallback._replace(
+                compressed=sanitized,
+                compressed_len=len(sanitized),
+                was_compressed=sanitized != output,
+                is_mismatch=False,
+            )
         payload = dataclasses.asdict(snapshot)
         payload.update(schema=_SCHEMA, exit_code=exit_code)
         # Validate the same JSON representation used by the storage adapter.

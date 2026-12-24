@@ -68,7 +68,7 @@ for manual installation, Antigravity CLI setup, and upgrading from v1.x.
 ## Documentation
 
 - [Codex setup](codex.md) — opt-in shell wrapper and project instructions.
-- [Context Recall and Code Outline](context.md) — inspect Python source and select saved output by file or line.
+- [Context Recall and Code Outline](context.md) — explore six languages, reopen diffs or traces, and connect diagnostics to edits.
 - [Optional Markdown workflow](markdown-workflow.md) — evaluate named section reads with Texio alongside normal targeted reads.
 - [Delta: changes between runs](delta.md) — activation, diagnostic states, retained details, and reproducible benchmarks.
 - [Compression quality gates](quality-gates.md) — compress saved logs and check budgets and required diagnostics before adopting new rules.

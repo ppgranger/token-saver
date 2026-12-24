@@ -121,7 +121,13 @@ def test_install_claude_populates_a_usable_tree(home):
         "src/delta_store.py",
         "src/delta_redaction.py",
         "src/context_cli.py",
+        "src/budget.py",
+        "src/changes.py",
+        "src/mcp_server.py",
         "src/outline.py",
+        "src/outline_blocks.py",
+        "src/outline_lexer.py",
+        "src/patches.py",
         "src/recall.py",
         "src/diagnostics.py",
         "src/processors/__init__.py",
@@ -298,6 +304,15 @@ def test_installed_outline_recalls_and_clears_masked_source(home):
     selected = run("show", match[1], "--lines", "3:4")
     assert selected.returncode == 0, selected.stderr
     assert selected.stdout == "    token = '***'\n    return 'café'\n"
+    assert run("show", match[1], "--symbol", "greet").stdout.endswith(
+        selected.stdout
+    )
+    module = project / "example.ts"
+    module.write_text("export function run() { return 42 }\n", encoding="utf-8")
+    assert "run" in run("outline", module.name).stdout
+    assert "show" in run("show", "--help").stdout
+    assert "--session" in run("mcp", "--help").stdout
+    assert "--source" in run("changes", "--help").stdout
     cleared = run("recall", "clear")
     assert cleared.returncode == 0, cleared.stderr
     assert run("show", match[1]).returncode == 1

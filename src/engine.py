@@ -320,6 +320,20 @@ class CompressionEngine:
         min_len = self._settings.get("min_input_length")
         min_ratio = self._settings.get("min_compression_ratio")
 
+        # A failed command or a short capture may bypass the processor that
+        # owns the masking rules. Never treat that bypass as safe to persist.
+        if len(output) < min_len or exit_code:
+            owner = self._select(command, None)
+            if (
+                owner is not None
+                and (len(output) < min_len or not owner.handles_failure)
+                and owner.redacted_secrets(command, output)
+            ):
+                masked = owner.mask_fallback(output)
+                self.last_event["redacted"] = True
+                if masked is None:
+                    return output, "none", False
+                return masked, owner.name, masked != output
         if len(output) < min_len:
             return output, "none", False
 

@@ -10,16 +10,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Static, line-addressable Python outlines and sanitized symbol extraction."""
+"""Static, line-addressable outlines and sanitized symbol extraction."""
 
 from __future__ import annotations
 
 import ast
 import copy
+import pathlib
+import re
 import warnings
 from typing import TYPE_CHECKING
 
 from src import delta_redaction
+from src import outline_blocks
+from src import outline_lexer
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -88,47 +92,159 @@ def _summary(
     return ast.unparse(node)
 
 
-def _render(tree: ast.Module, source: str, symbol: str | None) -> str:
-    """Mask before slicing so secrets spanning a block boundary stay masked."""
-    lines = source.split("\n")
-    masked = delta_redaction.sanitize(source).split("\n")
-    rows = []
-    selected = None
-    size = 0
-    for name, node in _entries(tree, masked if symbol is None else None):
-        start = _start(node, lines)
-        end = node.end_lineno or node.lineno
-        if symbol is not None:
-            if name == symbol or name.rsplit(".", 1)[-1] == symbol:
-                if selected is not None:
-                    raise ValueError(
-                        "ambiguous symbol. Use a unique qualified name"
-                    )
-                selected = (start, end)
-            continue
-
-        location = f"L{start}-{end}" if start != end else f"L{start}"
-        summary = delta_redaction.sanitize(_summary(name, node, lines, masked))
-        row = f"{location} {summary}"
-        size += len(row.encode("utf-8")) + 1
-        if size > MAX_SOURCE_BYTES:
-            raise ValueError("outline exceeds size limit")
-        rows.append(row)
-
-    if symbol is None:
-        return "\n".join(rows)
-    if selected is None:
-        raise ValueError("symbol not found")
-    start, end = selected
-    return "\n".join(masked[start - 1 : end])
+_LANGUAGES = {
+    "ts": "typescript",
+    "tsx": "typescript",
+    "mts": "typescript",
+    "cts": "typescript",
+    "js": "javascript",
+    "jsx": "javascript",
+    "mjs": "javascript",
+    "cjs": "javascript",
+    "java": "java",
+    "go": "go",
+    "rs": "rust",
+}
 
 
-def describe(source: str, *, symbol: str | None = None) -> str:
-    """Describe a Python module without executing or importing it.
+def language_for(path: str) -> str:
+    """Choose the source language by suffix, retaining Python as default.
 
     Args:
-        source: UTF-8 Python text of at most one MiB.
-        symbol: Dotted definition name, or a short name unique in the module.
+        path: A filename or path. The file is never opened.
+
+    Returns:
+        A language identifier accepted by describe and symbol_ranges.
+    """
+    suffix = pathlib.PurePath(path).suffix.lower().lstrip(".")
+    return _LANGUAGES.get(suffix, "python")
+
+
+def _language(language: str) -> str:
+    """Accept canonical language names and their file extension aliases."""
+    language = _LANGUAGES.get(language, language)
+    if language != "python" and language not in _LANGUAGES.values():
+        raise ValueError("unsupported source language")
+    return language
+
+
+def sanitize_source(source: str, *, language: str = "python") -> str:
+    """Mask a complete source file before capture or partial display.
+
+    Args:
+        source: Source text, including incomplete code for line selection.
+        language: Language identifier returned by language_for.
+
+    Returns:
+        Best-effort masking of recognized credentials with intact line endings.
+
+    Raises:
+        ValueError: Unsupported language, invalid text or oversized source.
+    """
+    if not isinstance(source, str):
+        raise ValueError("expected source text")
+    try:
+        if len(source.encode("utf-8")) > MAX_SOURCE_BYTES:
+            raise ValueError("source exceeds size limit")
+    except UnicodeError:
+        raise ValueError(
+            f"invalid {language.capitalize()} source encoding"
+        ) from None
+    language = _language(language)
+    if language != "python":
+        source = outline_lexer.mask_bindings(source, language)
+    return delta_redaction.sanitize(source)
+
+
+def _python_entries(
+    source: str, safe: str, *, selecting: bool
+) -> Iterator[outline_blocks.Entry]:
+    """Pair original AST positions with sanitized source offsets."""
+    with warnings.catch_warnings():
+        # Parser warnings can include excerpts from the unmasked source.
+        warnings.simplefilter("ignore")
+        tree = ast.parse(source)
+    lines = source.split("\n")
+    masked = safe.split("\n")
+    starts = [0]
+    starts.extend(m.end() for m in re.finditer("\n", safe))
+    for name, node in _entries(tree, None if selecting else masked):
+        first = _start(node, lines)
+        last = node.end_lineno or node.lineno
+        summary = "" if selecting else _summary(name, node, lines, masked)
+        yield outline_blocks.Entry(
+            name,
+            first,
+            last,
+            summary,
+            starts[first - 1],
+            starts[last - 1] + len(masked[last - 1]),
+        )
+
+
+def _index(
+    source: str, language: str, *, selecting: bool = False
+) -> tuple[str, Iterator[outline_blocks.Entry]]:
+    """Use normalized physical line numbers for all language front ends."""
+    language = _language(language)
+    safe = sanitize_source(source, language=language)
+    if "\x00" in source:
+        raise ValueError(f"invalid {language.capitalize()} source")
+    safe = safe.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if language == "python":
+        source = source.removeprefix("\ufeff").replace("\r\n", "\n")
+        source = source.replace("\r", "\n")
+        return safe, _python_entries(source, safe, selecting=selecting)
+    return safe, outline_blocks.entries(safe, language)
+
+
+def symbol_ranges(
+    source: str, *, language: str = "python"
+) -> dict[str, list[tuple[int, int]]]:
+    """Index qualified names for later lookup in masked source snapshots.
+
+    Args:
+        source: Full original UTF-8 text.
+        language: A language returned by language_for.
+
+    Returns:
+        Each visible dotted name's one-based inclusive ranges in source order.
+        Repeated declarations keep all positions to detect ambiguous names.
+
+    Raises:
+        ValueError: Invalid, oversized or excessively complex source or index.
+    """
+    result: dict[str, list[tuple[int, int]]] = {}
+    total = 0
+    try:
+        _, entries = _index(source, language)
+        for entry in entries:
+            name = entry.name
+            if (
+                not name
+                or "*" in name
+                or delta_redaction.sanitize(name) != name
+            ):
+                continue
+            total += len(name.encode("utf-8"))
+            if total > MAX_SOURCE_BYTES:
+                raise ValueError("symbol index exceeds size limit")
+            result.setdefault(name, []).append((entry.first, entry.last))
+    except (SyntaxError, RecursionError, OverflowError, MemoryError):
+        raise ValueError("invalid or overly complex source") from None
+    return result
+
+
+def describe(
+    source: str, *, symbol: str | None = None, language: str = "python"
+) -> str:
+    """Describe definitions and imports without executing or importing code.
+
+    Args:
+        source: UTF-8 text of at most one MiB.
+        symbol: Dotted definition name, or a short name unique in the file.
+        language: Python uses the interpreter's AST. JavaScript, TypeScript,
+            Go, Java and Rust use lexical declaration and block recognition.
 
     Returns:
         Imports and qualified signatures with inclusive line ranges, or the
@@ -139,29 +255,47 @@ def describe(source: str, *, symbol: str | None = None) -> str:
         ValueError: Invalid, oversized or excessively complex source, an
             oversized outline, or an invalid, missing or ambiguous symbol.
     """
-    if symbol is not None and (
-        not isinstance(symbol, str)
-        or not all(part.isidentifier() for part in symbol.split("."))
-    ):
-        raise ValueError("expected a dotted Python symbol")
-    if not isinstance(source, str):
-        raise ValueError("expected Python source text")
+    if symbol is not None:
+        if not isinstance(symbol, str):
+            raise ValueError("expected a dotted symbol")
+        checked = symbol
+        if _language(language) in {"javascript", "typescript"}:
+            checked = symbol.replace("$", "_")
+        if not all(part.isidentifier() for part in checked.split(".")):
+            raise ValueError("expected a dotted symbol")
     try:
-        if len(source.encode("utf-8")) > MAX_SOURCE_BYTES:
-            raise ValueError("Python source exceeds size limit")
-        # Python 3.10 reports NULs as ValueError instead of SyntaxError.
-        if "\x00" in source:
-            raise ValueError("invalid Python source")
-        source = source.removeprefix("\ufeff").replace("\r\n", "\n")
-        source = source.replace("\r", "\n")
-        # Parser warnings can include excerpts from the unmasked source.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            tree = ast.parse(source)
-        return _render(tree, source, symbol)
-    except (SyntaxError, UnicodeError) as error:
-        line = error.lineno if isinstance(error, SyntaxError) else None
-        location = f" at line {line}" if line else ""
+        safe, entries = _index(source, language, selecting=symbol is not None)
+        rows = []
+        selected = None
+        size = 0
+        for entry in entries:
+            if symbol is not None:
+                if (
+                    entry.name == symbol
+                    or entry.name.rsplit(".", 1)[-1] == symbol
+                ):
+                    if selected is not None:
+                        raise ValueError(
+                            "ambiguous symbol. Use a unique qualified name"
+                        )
+                    selected = entry
+                continue
+            location = f"L{entry.first}"
+            if entry.last != entry.first:
+                location += f"-{entry.last}"
+            row = f"{location} {delta_redaction.sanitize(entry.summary)}"
+            size += len(row.encode("utf-8")) + 1
+            if size > MAX_SOURCE_BYTES:
+                raise ValueError("outline exceeds size limit")
+            rows.append(row)
+        if symbol is None:
+            return "\n".join(rows)
+        if selected is None:
+            raise ValueError("symbol not found")
+        return safe[selected.start : selected.end]
+    except SyntaxError as error:
+        line = error.lineno
+        location = f" at line {line}" if line is not None else ""
         raise ValueError(f"invalid Python source{location}") from None
     except (RecursionError, OverflowError, MemoryError):
-        raise ValueError("Python source is too complex") from None
+        raise ValueError("source is too complex") from None

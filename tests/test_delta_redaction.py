@@ -352,3 +352,71 @@ def test_source_syntax_does_not_exempt_secret_values(original):
     assert "synthetic" not in masked
     assert "***" in masked
     assert delta_redaction.sanitize(masked) == masked
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ('src/secret.py:API_KEY="synthetic"', 'src/secret.py:API_KEY="***"'),
+        (
+            'src/secret.yaml:12:token: "synthetic value"',
+            'src/secret.yaml:12:token: "***"',
+        ),
+        (
+            "src/secret.yaml:12:token: synthetic value",
+            "src/secret.yaml:12:token: ***",
+        ),
+        (
+            r"C:\my files\secret.env:12:5:TOKEN=synthetic value",
+            r"C:\my files\secret.env:12:5:TOKEN=***",
+        ),
+        ('token: Optional[str] = "synthetic"', 'token: Optional[str] = "***"'),
+        (
+            'def login(token: typing.Optional[str] = "synthetic", port=42):',
+            'def login(token: typing.Optional[str] = "***", port=42):',
+        ),
+        (
+            'def login(password: Optional[bytes] = b"left" b"right"):',
+            'def login(password: Optional[bytes] = b"***" b"***"):',
+        ),
+        ('token = "left" "right"', 'token = "***" "***"'),
+        ('token = "left" + r"right"', 'token = "***" + r"***"'),
+        ('token = (\n"left"\n "right")', 'token = (\n"***"\n "***")'),
+        (
+            "def login(token: Optional[str], port=42):",
+            "def login(token: Optional[str], port=42):",
+        ),
+    ],
+)
+def test_source_assignments_keep_paths_and_complete_literal_boundaries(
+    source, expected
+):
+    assert delta_redaction.sanitize(source) == expected
+    assert delta_redaction.sanitize(expected) == expected
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize("operator", ["<<END", "<<-END", '"old" -> <<-END'])
+def test_terraform_heredocs_preserve_following_failures(ending, operator):
+    source = ending.join(
+        [
+            f"    ~ password = {operator}",
+            "        - synthetic-old",
+            "        + synthetic-new",
+            "      END",
+            "Error: provider unavailable",
+        ]
+    )
+    result = delta_redaction.sanitize(source)
+    assert "synthetic" not in result
+    assert "old" not in result
+    assert result.count(ending) == source.count(ending)
+    assert result.endswith("Error: provider unavailable")
+    assert delta_redaction.sanitize(result) == result
+
+
+def test_truncated_heredoc_masks_until_end_of_capture():
+    source = "    + token = <<-EOT\n   synthetic\n  NOT_EOT\n  synthetic-tail"
+    result = delta_redaction.sanitize(source)
+    assert "synthetic" not in result
+    assert result.count("\n") == source.count("\n")

@@ -7,10 +7,10 @@ nav_order: 8
 
 # See what changed after the last edit
 
-Delta compares diagnostics from repeated command executions. New and changed
-failures show their full captured details; unchanged failures keep a summary and
-an identifier. The current exit status and totals remain visible, and retained
-details can be retrieved without running the command again.
+Delta compares diagnostics, file patches and resource changes across repeated
+commands. A Delta report shows the current exit status, totals, full masked
+details for new or changed entries, and a summary for each unchanged entry.
+You can retrieve retained details without running the command again.
 
 Delta is an **experimental, opt-in feature introduced in 3.0.0**.
 The interface and supported formats may evolve.
@@ -63,21 +63,19 @@ On the first comparable run, all current diagnostics are `NEW`. A changed
 traceback also produces full details again. **These responses can be larger than
 ordinary v2 compression** when retaining full new or changed details requires it.
 
-If ordinary sanitized compression is no larger and already includes every full
-new or changed diagnostic, Token-Saver displays that result instead. With only
-unchanged diagnostics, Delta is therefore displayed only when strictly shorter.
-The valid snapshot is retained as a baseline in either case. Saving a baseline
-does not necessarily produce a visible Delta response or retrieval identifier.
+Token-Saver can show ordinary compression when it is as short or shorter and
+already includes every new or changed diagnostic in full. A valid snapshot
+still becomes the baseline even when no Delta report or run ID appears.
 
 Use `pytest -v` when you want individual passing test results. A quiet summary
 such as `10 passed` does not prove that a particular previously failing test ran.
 Likewise, a Ruff diagnostic disappearing does not establish that a test passed:
 it is reported as `NOT OBSERVED`, even if the current lint summary is successful.
 
-Captured warnings and other surrounding text remain in each response. This can
-limit savings when most output is outside the recognized diagnostics. This
-preservation applies to the Delta rendering; ordinary-compression fallbacks
-retain their existing configured truncation and warning-grouping behavior.
+Delta reports keep surrounding text, including warnings. A repeated test
+failure can still be followed by a new unhandled error. If ordinary compression
+omits a recognized critical line outside the parsed diagnostics, Delta uses the
+masked capture as its fallback, including when snapshot storage fails.
 
 ## Retrieve details without rerunning
 
@@ -90,8 +88,10 @@ token-saver delta show RUN --diagnostic 'tests/test_api.py::test_login'
 ```
 
 Replace `RUN` with the 32-character identifier printed by Delta. The optional
-`--diagnostic` value must match the exact identifier in that snapshot. Pytest
-identifiers are test node IDs; Ruff identifiers are `path:row:column:rule`.
+`--diagnostic` value must match the exact identifier in that snapshot. Examples
+include a pytest node ID, `path:row:column:rule` for Ruff or ESLint,
+`src/auth.ts:4:5:TS2345` for TypeScript, a Git path or a Terraform address.
+Delta run IDs and [Context Recall](context.md) IDs use separate stores.
 
 `show` reads a complete snapshot of that run, including full details for failures
 that were previously summarized as unchanged. It needs no earlier snapshot and
@@ -117,13 +117,15 @@ place of an execution.
 | Ruff | `ruff check` full or concise text diagnostics, including current `RULE message` blocks and legacy `path:row:column: RULE message` lines, with a matching final summary. | JSON and other machine formats, fix/diff/watch modes, statistics, quiet output, redirected output files, and forced-success exit modes. |
 | Jest and Vitest | Text failures with test identities and consistent test totals, including `npx jest` and `vitest run`. | Watch mode, missing failure blocks or conflicting totals. |
 | ESLint | Stylish output with file, line, column, rule and matching counts. | Fix mode, machine formats, incomplete reports. |
-| TypeScript | Located `tsc` diagnostics with a TS code, including `npx tsc --noEmit`. | Watch mode, unlocated errors, duplicate diagnostic identities. |
-| Terraform and OpenTofu | Recognized `plan` resource changes and located errors from `plan` and `validate`. | Apply, incomplete blocks, resource totals that disagree with the plan. |
-| Git | Unified `git diff` blocks by path and short or porcelain v1 status rows. | Incomplete hunks, duplicate paths, NUL-delimited status. |
+| TypeScript | Located `tsc` diagnostics with a TS code, including `npx tsc --noEmit`. | Watch or build mode, unlocated errors, duplicate diagnostic identities. |
+| Terraform and OpenTofu | Text `plan` resource changes and located errors from `plan` and `validate`. | Apply, JSON, incomplete blocks, resource totals that disagree with the plan. |
+| Git | Unified `git diff` blocks by path, including `--cached`, and short or porcelain v1 status rows. | Incomplete hunks, duplicate paths, NUL-delimited status. |
 
 For example, after a repeated `git diff`, unchanged files may appear by path
 while a newly edited file keeps its patch. A missing path does not prove a fix.
-Silent successful checks that establish an empty baseline stay silent.
+An empty successful `git diff`, `tsc` or `eslint` run resets its baseline
+without printing a report. A clean `git status --short --branch` can do the
+same while still printing the branch header.
 
 Simple executable paths, Python module invocations, and `uv run`, `poetry run`,
 or `pipx run` launchers can be recognized when they reach the wrapper. This does
@@ -132,11 +134,11 @@ not broaden the hook's existing command eligibility rules.
 Delta excludes shell chains, pipes, redirections, and substitutions, including
 pipes that ordinary compression may accept. It also declines unknown formats,
 more than 500 diagnostics and input larger than **1,000,000 UTF-8 bytes**.
-Parsers check the actual exit status. Only TypeScript diagnostics and
-`plan -detailed-exitcode` can accept status `2` alongside the usual `0` or `1`.
-Uncertain parsing or unavailable storage
-returns ordinary compression, retaining any redaction already applied. The
-wrapper still returns the command's actual exit status.
+Parsers check the actual exit status against the captured result. For example,
+`git diff --exit-code` expects status `1` for a nonempty patch. Status `2` is
+accepted only for TypeScript diagnostics or a nonempty resource plan with
+`-detailed-exitcode`. Ambiguous or unsupported reports skip comparison.
+The wrapper preserves the command's exit status and any masking already applied.
 
 If an ordinary processor has already masked secrets, Delta keeps that result
 and does not capture a snapshot from the original output. This preserves custom
@@ -265,8 +267,10 @@ to record command metadata and size measurements separately.
 Delta applies deterministic secret masking before parsing, comparing, or
 storing a snapshot, and again when showing it. It recognizes specific credential
 assignments, authorization headers, URL passwords, token formats, and private
-keys. **This is not universal secret detection:** unfamiliar secrets and formats
-can remain in captured output.
+keys. Recognized sensitive assignments are masked on added and removed Git
+lines, on both sides of quoted Terraform changes, and in Terraform heredocs.
+An unterminated sensitive heredoc can mask the rest of the capture. Unfamiliar
+secrets may remain, so keep Delta disabled for sensitive workloads.
 
 To stop recording and remove retained history:
 

@@ -1,6 +1,6 @@
 ---
 title: Cloud CLI
-description: Handles cloud provider CLI output.
+description: Sample AWS, Google Cloud and Azure command output and route recognized Google Cloud log reads to Smart Logs.
 permalink: /processors/cloud_cli/
 parent: Processors
 ---
@@ -9,73 +9,43 @@ parent: Processors
 
 **File:** `src/processors/cloud_cli.py` | **Priority:** 39 | **Name:** `cloud_cli`
 
-Handles cloud provider CLI output.
+The processor samples JSON, tables and text from `aws`, `gcloud` and `az`.
 
-## Supported Commands
+## Google Cloud log reads
 
-aws, gcloud, az (Azure CLI).
+[Smart Logs](structured_log.md) handles `gcloud logging read` and
+`gcloud run [services|jobs] logs read`, including common global options such
+as `--account user@example.invalid`, `--verbosity=info` and `--project demo`.
+Other commands such as `gcloud logging sinks list` use the general sampler.
 
-Recognized `gcloud logging read` and Cloud Run log reads are routed to
-[Smart Logs](structured_log.md) before general cloud output processing.
-
-## Strategy
+## Sampling limits
 
 | Format | Strategy |
 |---|---|
-| JSON output (describe/list) | Recursively compresses nested JSON: truncates at depth 4, collapses arrays > 5 items to first 3 + count. Preserves all error/status/state/name/id/arn/type/tag fields at full depth |
-| Table output (`--output table`) | Keeps header + first 15 and last 5 rows |
-| Text/TSV output (`--output text`) | Keeps first 20 and last 10 lines |
+| JSON | Summarizes nested objects at depth 4 by default. Keys such as `status`, `error` and `name` allow extra depth. Strings longer than 200 characters are shortened. |
+| JSON arrays | Keeps the first 3 elements and an omission count when an array has more than 5 items. |
+| Tables | Keeps the header and the first 15 and last 5 data rows for tables over 20 rows. |
+| Text and TSV | Keeps the first 20 and last 10 lines for streams over 30 lines. |
 
-## What is preserved
-
-- Resource identifiers (IDs, ARNs, names)
-- State/status information
-- Error messages and codes
-- Tag key-value pairs
-- First and last items in large lists
-
-## What is removed
-
-- Deeply nested metadata beyond depth 4 (replaced with `{... N keys}`)
-- Middle items in large arrays (replaced with `... (N more items)`)
-- Long string values truncated at 200 characters
-- Middle rows in large tables
+Fields inside omitted entries can disappear, including resource IDs and errors.
+Add `--remember` to save a masked capture for [later inspection](../context.md).
 
 ## Example
 
-**Before** (aws ec2 describe-instances, 648 lines):
-```json
-{
-  "Reservations": [
-    {
-      "Instances": [
-        {
-          "InstanceId": "i-0abc123",
-          "State": {"Name": "running"},
-          "Tags": [{"Key": "Name", "Value": "prod-web"}],
-          "SecurityGroups": [... 10 items],
-          ...
-        }
-      ]
-    }
-  ]
-}
+A captured region list illustrates how array sampling works.
+
+```bash
+token-saver compress "aws ec2 describe-regions --query 'Regions[].RegionName'" <<'JSON'
+["us-east-1", "us-east-2", "us-west-1", "us-west-2", "eu-west-1",
+ "eu-west-2", "eu-west-3", "eu-central-1", "eu-north-1"]
+JSON
 ```
 
-**After** (16 lines):
 ```json
-{
-  "Reservations": [
-    {
-      "Instances": [
-        {
-          "InstanceId": "i-0abc123",
-          "State": {"Name": "running"},
-          "Tags": [{"Key": "Name", "Value": "prod-web"}],
-          "SecurityGroups": "[... 10 items]"
-        }
-      ]
-    }
-  ]
-}
+[
+  "us-east-1",
+  "us-east-2",
+  "us-west-1",
+  "... (6 more items)"
+]
 ```
