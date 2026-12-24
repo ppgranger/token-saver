@@ -60,6 +60,9 @@ from src import command_policy
 from src import config
 from src import core
 from src import delta
+from src import delta_redaction
+from src import recall
+from src import shell_syntax
 
 # --- Debug logging (writes to data_dir/hook.log when TOKEN_SAVER_DEBUG=true)
 # ---
@@ -622,11 +625,25 @@ def main():
     output = stdout
     if stderr:
         output = (output + "\n" + stderr) if output else stderr
+    original_size = len(output)
     output = _cap_output(output)
-
-    if not output.strip():
+    session = os.environ.get("TOKEN_SAVER_SESSION", "")
+    if not output.strip() and (
+        dry_run or not config.get("delta_enabled") or not session
+    ):
         sys.exit(returncode)
 
+    remember = (
+        not dry_run
+        and config.get("recall_enabled")
+        and config.get("enabled")
+        and original_size == len(output)
+        and not shell_syntax.has_unquoted(
+            command_str, ("|", "&", ";", "\n", "<", ">", "$(", "`")
+        )
+    )
+    if remember:
+        output = delta_redaction.sanitize(output)
     primary_cmd = src.chain_utils.extract_primary_command(command_str)
     result = core.compress(
         primary_cmd, output, engine=engine, exit_code=returncode
@@ -653,8 +670,26 @@ def main():
         result,
         engine=engine,
         exit_code=returncode,
-        session_id=os.environ.get("TOKEN_SAVER_SESSION", ""),
+        session_id=session,
     )
+    if not output.strip():
+        # A silent success can reset a Delta baseline without host output.
+        sys.exit(returncode)
+    if remember:
+        display = result.compressed
+        if len(display) < len(output) and not engine.last_event.get("redacted"):
+            context_id = recall.remember(output, display)
+            if context_id:
+                hint = f"[Context ID: {context_id}]"
+                display = display.rstrip("\n") + "\n" + hint + "\n"
+            else:
+                _log.warning("Context unavailable; retaining output")
+        result = result._replace(
+            compressed=display,
+            compressed_len=len(display),
+            original_len=original_size,
+            was_compressed=len(display) < original_size,
+        )
 
     # Savings are attributed to the full command string (not just the primary)
     # so stats group by what the user actually typed.

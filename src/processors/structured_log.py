@@ -10,23 +10,61 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Summarize JSON Lines logs from stern, kubetail, and related tools."""
+"""Preserve incidents from JSON, JSON Lines and timestamped service logs."""
+
+from __future__ import annotations
 
 import collections
+import dataclasses
+import datetime
 import json
 import re
+from typing import TYPE_CHECKING
 
 from src import config
+from src import delta_redaction
 from src.processors import base
+from src.processors import critical
+from src.processors import generic
 from src.processors import utils
 
-_STERN_RE = re.compile(r"\b(stern|kubetail)\b")
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
-# Common JSON log level keys
+# CloudCliProcessor uses this same expression to leave log reads to us. Avoid
+# matching a command whose filter or arguments happen to mention a log reader.
+GCLOUD_READ = (
+    r"gcloud\s+(?:(?:--(?:project|configuration|format|region)(?:=|\s+)\S+"
+    r"|--quiet|alpha|beta)\s+)*(?:logging\s+read"
+    r"|run\s+(?:(?:services|jobs)\s+)?logs\s+read)(?=\s|$)"
+)
+_COMMAND = re.compile(rf"^(?:(?:stern|kubetail)(?=\s|$)|{GCLOUD_READ})")
 _LEVEL_KEYS = ("level", "severity", "log_level", "loglevel", "lvl", "log.level")
-_MESSAGE_KEYS = ("msg", "message", "text", "log", "body")
+_MESSAGE_KEYS = ("msg", "message", "textPayload", "text", "log", "body")
 _TIMESTAMP_KEYS = ("timestamp", "time", "ts", "@timestamp", "datetime", "date")
-
+_STATUS_KEYS = (
+    "status",
+    "statusCode",
+    "status_code",
+    "http_status",
+    "http.status_code",
+    "http_status_code",
+    "httpStatusCode",
+    "httpStatus",
+    "code",
+)
+_TRACE_KEYS = (
+    "trace",
+    "traceId",
+    "trace_id",
+    "trace.id",
+    "logging.googleapis.com/trace",
+    "spanId",
+    "span_id",
+    "requestId",
+    "request_id",
+    "traceparent",
+)
 _ERROR_LEVELS = {
     "error",
     "fatal",
@@ -35,19 +73,290 @@ _ERROR_LEVELS = {
     "err",
     "crit",
     "emerg",
+    "emergency",
     "alert",
 }
-_WARN_LEVELS = {"warn", "warning"}
+_STATUS_ERROR = re.compile(r"\b[45]\d\d\b")
+_TEXT_ERROR = re.compile(r"\b(?:critical|emergency|alert)\b", re.IGNORECASE)
+_TEXT_TRACE = re.compile(
+    r"\b(?:trace(?:[._-]?id|parent)?|span[._-]?id|request[._-]?id)"
+    r"\s*[:=]\s*[^\s,;]+",
+    re.IGNORECASE,
+)
+_TEXT_TIME = re.compile(
+    r"^\[?(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?"
+    r"(?:Z|[+-]\d\d:\d\d)?)\]?\s+"
+)
+
+
+def _period(times: list[str]) -> str:
+    """Compare like timestamps, retaining unknown or mixed formats verbatim."""
+    if len(times) == 1:
+        return times[0]
+    try:
+        if all(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", t) for t in times):
+            first, last = min(times, key=float), max(times, key=float)
+        else:
+            dates = [
+                datetime.datetime.fromisoformat(t.replace("Z", "+00:00"))
+                for t in times
+            ]
+            first = times[dates.index(min(dates))]
+            last = times[dates.index(max(dates))]
+    except (ValueError, TypeError):
+        return ", ".join(dict.fromkeys(times))
+    return first if first == last else f"{first}..{last}"
+
+
+@dataclasses.dataclass
+class _Incident:
+    """Count matching events in input order without losing trace identities."""
+
+    count: int = 0
+    times: list[str] = dataclasses.field(default_factory=list)
+    traces: dict[str, None] = dataclasses.field(default_factory=dict)
+
+    def add(self, timestamp: str, traces: list[str]) -> None:
+        """Accumulate one occurrence, keeping distinct traces in order."""
+        self.count += 1
+        if timestamp:
+            self.times.append(timestamp)
+        for trace in traces:
+            self.traces[trace] = None
+
+    def render(self, signature: str) -> str:
+        """Render the number of occurrences, observed range and trace IDs."""
+        parts = [f"  {self.count}x", signature]
+        if self.times:
+            parts.append(_period(self.times))
+        parts.extend(self.traces)
+        return " ".join(parts)
+
+
+def _mapping(value: object) -> dict:
+    """Ignore non-object fields in loosely structured input."""
+    return value if isinstance(value, dict) else {}
+
+
+def _first(records: tuple[dict, ...], keys: tuple[str, ...]) -> str:
+    """Pick the first available value, preserving non-string status codes."""
+    for record in records:
+        for key in keys:
+            value = record.get(key)
+            if value is not None and value != "":
+                return str(value)
+    return ""
+
+
+def _event(
+    record: dict,
+    prefix: str,
+) -> tuple[str, str, str, list[str]]:
+    """Extract a level and optional incident signature from a single entry."""
+    payload = _mapping(record.get("jsonPayload"))
+    request = _mapping(record.get("httpRequest") or payload.get("httpRequest"))
+    labels = _mapping(_mapping(record.get("resource")).get("labels"))
+    fields = (record, payload, _mapping(record.get("labels")))
+    level = _first(fields, _LEVEL_KEYS).strip().lower()
+    message = _first(fields, _MESSAGE_KEYS)
+    status = _first((request, *fields), _STATUS_KEYS)
+    details = []
+    for item in fields:
+        for key in ("error", "exception", "stack", "stacktrace", "stack_trace"):
+            if item.get(key):
+                details.append(f"{key}={item[key]}")
+    if not (
+        level in _ERROR_LEVELS
+        or details
+        or critical.is_critical(message)
+        or _STATUS_ERROR.search(status)
+        or _STATUS_ERROR.search(message)
+    ):
+        return level or "unknown", "", "", []
+
+    service = (
+        _first(
+            (*fields, labels), ("service", "service_name", "serviceName", "app")
+        )
+        or prefix
+    )
+    timestamp = _first(fields, _TIMESTAMP_KEYS)
+    traces = []
+    for item in (*fields, request, labels):
+        for key in _TRACE_KEYS:
+            if item.get(key):
+                traces.append(f"{key}={item[key]}")
+    traces.extend(_TEXT_TRACE.findall(message))
+    signature = [f"[{(level or 'error').upper()}]"]
+    if service:
+        signature.append(f"service={service}")
+    if status:
+        signature.append(f"status={status}")
+    code = _first(fields, ("code",))
+    if code and code != status:
+        signature.append(f"code={code}")
+    for key in ("requestMethod", "requestUrl"):
+        if request.get(key):
+            signature.append(str(request[key]))
+    if message:
+        signature.append(_TEXT_TRACE.sub("", message).strip())
+    signature.extend(details)
+    if not (message or details or status):
+        # An unknown error shape may hold its only evidence in other fields.
+        signature.append(json.dumps(record, ensure_ascii=False))
+    return level or "error", " ".join(signature).strip(), timestamp, traces
+
+
+def _parse(output: str) -> tuple[list[tuple[dict, str]], list[str]]:
+    """Separate JSON entries from unclassified lines, retaining mixed output."""
+    records: list[tuple[dict, str]] = []
+    plain = []
+    if output.lstrip().startswith(("[", "{")):
+        try:
+            document = json.loads(output)
+        except (ValueError, RecursionError):
+            document = None
+        if isinstance(document, dict):
+            document = document.get("entries", [document])
+        if isinstance(document, list):
+            if all(isinstance(item, dict) for item in document):
+                return [(item, "") for item in document], []
+            return [], [output]
+
+    for line in output.splitlines():
+        # Stern commonly prefixes a JSON entry with its pod and container.
+        prefix, brace, remainder = line.partition("{")
+        if brace and len(prefix.split()) <= 2:
+            try:
+                entry = json.loads(brace + remainder)
+            except (ValueError, RecursionError):
+                entry = None
+            if isinstance(entry, dict):
+                stamp = _TEXT_TIME.match(prefix)
+                if stamp:
+                    entry.setdefault("timestamp", stamp[1])
+                    prefix = prefix[stamp.end() :]
+                records.append(
+                    (entry, prefix.strip().removesuffix("|").strip())
+                )
+                continue
+        if line.strip():
+            plain.append(line)
+    return records, plain
+
+
+def _summarize(output: str, fallback: Callable[[str], str] | None) -> str:
+    """Group recognized incidents and keep unknown mixed output verbatim."""
+    # YAML separates related fields across lines. An ordinary head/tail
+    # sample cannot safely retain every field belonging to a given request.
+    if output.lstrip().startswith("---"):
+        return output
+    records, plain = _parse(output)
+    counts: collections.Counter[str] = collections.Counter()
+    groups: dict[str, _Incident] = collections.defaultdict(_Incident)
+    extra = []
+    for record, prefix in records:
+        level, signature, timestamp, traces = _event(record, prefix)
+        counts[level] += 1
+        if signature:
+            groups[signature].add(timestamp, traces)
+        elif level == "unknown":
+            extra.append(f"{prefix} {json.dumps(record, ensure_ascii=False)}")
+
+    if fallback is not None and not groups:
+        return fallback(output)
+    if records:
+        extra.extend(plain)
+    else:
+        for line in plain:
+            stamp = _TEXT_TIME.match(line)
+            body = line[stamp.end() :] if stamp else line
+            if (
+                critical.is_critical(body)
+                or _STATUS_ERROR.search(body)
+                or _TEXT_ERROR.search(body)
+            ):
+                signature = _TEXT_TRACE.sub("", body).strip()
+                groups[signature].add(
+                    stamp[1] if stamp else "", _TEXT_TRACE.findall(body)
+                )
+            elif not stamp or _TEXT_TRACE.search(body):
+                extra.append(line)
+        if not groups:
+            if any(_TEXT_TRACE.search(line) for line in plain):
+                return output
+            return utils.compress_log_lines(
+                output.splitlines(),
+                keep_head=config.get("kubectl_keep_head"),
+                keep_tail=config.get("kubectl_keep_tail"),
+            )
+
+    result = [f"{len(records) or len(plain)} log entries:"]
+    for level, count in counts.most_common():
+        result.append(f"  {level}: {count}")
+    if groups:
+        errors = sum(group.count for group in groups.values())
+        result.append(f"Errors ({errors}):")
+        for signature, group in groups.items():
+            result.append(group.render(signature))
+    result.extend(extra)
+    return "\n".join(result)
+
+
+def masks_credentials(output: str) -> bool:
+    """Check for recognized credentials before a size or error fallback.
+
+    Args:
+        output: Original log stream, including any terminal formatting.
+
+    Returns:
+        Whether the sanitized log text differs beyond ANSI removal.
+    """
+    clean = generic.ANSI_RE.sub("", output)
+    return delta_redaction.sanitize(clean) != clean
+
+
+def summarize(
+    output: str, *, fallback: Callable[[str], str] | None = None
+) -> str:
+    """Group incidents after masking recognized credentials.
+
+    Args:
+        output: The complete captured stream.
+        fallback: Optional Docker or Kubernetes log formatter to retain for
+            streams without identifiable JSON incidents. It only receives
+            the masked stream.
+
+    Returns:
+        The shorter summary or the sanitized capture.
+    """
+    safe = delta_redaction.sanitize(generic.ANSI_RE.sub("", output))
+    if not safe.strip():
+        return safe
+    try:
+        summary = _summarize(safe, fallback)
+    except RecursionError:
+        # Nested JSON may exceed the serializer's recursion limit.
+        return safe
+    # A JSON string can introduce terminal controls or lone surrogates
+    # even though its original spelling only contained ASCII escapes.
+    summary = re.sub(
+        r"[\x00-\x08\x0b-\x1f\x7f]",
+        lambda match: repr(match[0])[1:-1],
+        summary,
+    )
+    summary = summary.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    summary = delta_redaction.sanitize(summary)
+    return summary if len(summary) < len(safe) else safe
 
 
 class StructuredLogProcessor(base.Processor):
-    """Summarize repeated JSON log structures and retain error entries."""
+    """Group exact incident signatures, including service and HTTP status."""
 
     priority = 45
     handles_failure = True
-    hook_patterns = [
-        r"^(stern|kubetail)\b",
-    ]
+    preserve_on_mismatch = True
+    hook_patterns = [_COMMAND.pattern]
 
     @property
     def name(self) -> str:
@@ -55,152 +364,21 @@ class StructuredLogProcessor(base.Processor):
         return "structured_log"
 
     def can_handle(self, command: str) -> bool:
-        """Return whether this processor supports the supplied command.
+        """Recognize Stern, Kubetail and Google Cloud log reads."""
+        return bool(_COMMAND.match(re.sub(r"^\s*(?:\S*/)?", "", command)))
 
-        Args:
-            command: Shell command text used for routing.
-
-        Returns:
-            Whether the command matches this processor's supported tools.
-        """
-        return bool(_STERN_RE.search(command))
+    def redacted_secrets(self, command: str, output: str) -> bool:
+        """Report whether recognized log credentials require a safe fallback."""
+        return masks_credentials(output)
 
     def process(self, command: str, output: str) -> str:
-        """Compress captured output according to this processor's rules.
+        """Retain recognized error signatures, time ranges and trace IDs.
 
         Args:
-            command: Original shell command used to select output handling.
-            output: Captured command output before this transformation.
+            command: Label used only to select this processor.
+            output: Captured logs, possibly interspersed with command errors.
 
         Returns:
-            Compressed text, or the input when no safe reduction is available.
+            A summary or sanitized original when no shorter result is safe.
         """
-        if not output or not output.strip():
-            return output
-
-        lines = output.splitlines()
-        if len(lines) < 5:
-            return output
-
-        # Try to parse as JSON lines
-        parsed_lines: list[dict | None] = []
-        json_count = 0
-        for line in lines:
-            stripped = line.strip()
-            if not stripped:
-                parsed_lines.append(None)
-                continue
-            try:
-                obj = json.loads(stripped)
-                if isinstance(obj, dict):
-                    parsed_lines.append(obj)
-                    json_count += 1
-                else:
-                    parsed_lines.append(None)
-            except (json.JSONDecodeError, ValueError):
-                parsed_lines.append(None)
-
-        non_empty = sum(1 for line in lines if line.strip())
-        # If less than 50% lines are JSON objects, fall back to log compression
-        if non_empty == 0 or json_count / non_empty < 0.5:
-            keep_head = config.get("kubectl_keep_head")
-            keep_tail = config.get("kubectl_keep_tail")
-            return utils.compress_log_lines(
-                lines, keep_head=keep_head, keep_tail=keep_tail
-            )
-
-        return self._process_json_lines(lines, parsed_lines)
-
-    def _process_json_lines(
-        self, raw_lines: list[str], parsed: list[dict | None]
-    ) -> str:
-        # Group by level
-        """Group repeated JSON messages and retain error entries and context."""
-        level_counts: dict[str, int] = collections.defaultdict(int)
-        error_lines: list[str] = []
-        total = 0
-
-        for i, obj in enumerate(parsed):
-            if obj is None:
-                continue
-            total += 1
-            level = self._extract_level(obj)
-            level_counts[level] += 1
-
-            if level in _ERROR_LEVELS:
-                msg = self._extract_message(obj)
-                if msg:
-                    error_lines.append(f"  [{level.upper()}] {msg}")
-                else:
-                    # Keep raw line but truncate
-                    raw = raw_lines[i].strip()
-                    if len(raw) > 200:
-                        raw = raw[:197] + "..."
-                    error_lines.append(f"  {raw}")
-
-        result = [f"{total} log entries:"]
-
-        # Level summary
-        for level in (
-            "error",
-            "fatal",
-            "critical",
-            "panic",
-            "warn",
-            "warning",
-            "info",
-            "debug",
-            "trace",
-        ):
-            if level in level_counts:
-                result.append(f"  {level}: {level_counts[level]}")
-
-        # Other levels not in the standard list
-        for level, count in sorted(level_counts.items(), key=lambda x: -x[1]):
-            if level not in (
-                "error",
-                "fatal",
-                "critical",
-                "panic",
-                "warn",
-                "warning",
-                "info",
-                "debug",
-                "trace",
-            ):
-                result.append(f"  {level}: {count}")
-
-        # Show error messages
-        if error_lines:
-            result.append(f"\nErrors ({len(error_lines)}):")
-            max_errors = 10
-            result.extend(error_lines[:max_errors])
-            if len(error_lines) > max_errors:
-                result.append(f"  ... ({len(error_lines) - max_errors} more)")
-
-        return "\n".join(result)
-
-    def _extract_level(self, obj: dict) -> str:
-        """Extract log level from a JSON log entry."""
-        for key in _LEVEL_KEYS:
-            if key in obj:
-                val = str(obj[key]).lower().strip()
-                return val
-        # Fallback: look for common patterns in message
-        msg = self._extract_message(obj)
-        if msg:
-            if re.search(r"\b(ERROR|FATAL|PANIC)\b", msg):
-                return "error"
-            if re.search(r"\bWARN(ING)?\b", msg):
-                return "warn"
-        return "unknown"
-
-    def _extract_message(self, obj: dict) -> str:
-        """Extract message from a JSON log entry."""
-        for key in _MESSAGE_KEYS:
-            if key in obj:
-                val = str(obj[key])
-                if len(val) > 200:
-                    val = val[:197] + "..."
-                return val
-        return ""
+        return summarize(output)

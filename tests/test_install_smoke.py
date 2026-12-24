@@ -120,8 +120,12 @@ def test_install_claude_populates_a_usable_tree(home):
         "src/delta_cli.py",
         "src/delta_store.py",
         "src/delta_redaction.py",
+        "src/context_cli.py",
+        "src/outline.py",
+        "src/recall.py",
         "src/diagnostics.py",
         "src/processors/__init__.py",
+        "src/processors/diagnostic_blocks.py",
     ):
         assert os.path.isfile(os.path.join(core, rel)), (
             f"missing {rel} in {core}"
@@ -253,6 +257,50 @@ def test_installed_delta_repeats_and_reads_without_rerunning(home):
     assert "installed failure" in show.stdout
     assert "actual == list(range(40))" in show.stdout
     assert (project / "executions.txt").read_text(encoding="utf-8") == "xxx"
+
+
+def test_installed_outline_recalls_and_clears_masked_source(home):
+    """Run only the installed tree, even if the checkout is editable."""
+    assert _run_installer(home, "--target", "claude").returncode == 0
+    launcher = pathlib.Path(_data_dir(home)) / "bin" / "token-saver"
+    project = pathlib.Path(home) / "fixture project"
+    project.mkdir()
+    source = project / "sample module.py"
+    source.write_text(
+        "import missing_fixture_dependency\n"
+        "def greet():\n"
+        "    token = 'synthetic-inert'\n"
+        "    return 'café'\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    def run(*args: str) -> subprocess.CompletedProcess:
+        # -I and -S exclude local import paths and editable site packages.
+        return subprocess.run(  # noqa: S603 — installed sandbox CLI only.
+            [sys.executable, "-I", "-S", "-X", "utf8", str(launcher), *args],
+            cwd=project,
+            env=_sandbox_env(home),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+
+    preview = run("outline", source.name, "--remember")
+    assert preview.returncode == 0, preview.stderr
+    assert "L2-4 def greet()" in preview.stdout
+    assert "synthetic-inert" not in preview.stdout + preview.stderr
+    match = re.search(r"Context ID: ([0-9a-f]{32})", preview.stderr)
+    assert match is not None
+    source.unlink()
+    selected = run("show", match[1], "--lines", "3:4")
+    assert selected.returncode == 0, selected.stderr
+    assert selected.stdout == "    token = '***'\n    return 'café'\n"
+    cleared = run("recall", "clear")
+    assert cleared.returncode == 0, cleared.stderr
+    assert run("show", match[1]).returncode == 1
 
 
 def test_install_registers_the_hook(home):

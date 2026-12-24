@@ -23,6 +23,25 @@ from src import delta_redaction
     ("original", "expected"),
     [
         ("PASSWORD=synthetic-value", "PASSWORD=***"),
+        ("+PASSWORD=synthetic with spaces", "+PASSWORD=***"),
+        ("-PASSWORD=synthetic with spaces", "-PASSWORD=***"),
+        ("-ghp_" + "a" * 36, "-***"),
+        (
+            '  ~ password = "before" -> "after" # forces replacement',
+            '  ~ password = "***" -> "***" # forces replacement',
+        ),
+        (
+            '  ~ password = "" -> "long replacement"',
+            '  ~ password = "***" -> "***"',
+        ),
+        (
+            '  ~ password = null -> "long replacement"',
+            "  ~ password = ***",
+        ),
+        (
+            "\x1b[31m-API_\x1b[0mKEY=synthetic\n+API_KEY=replacement\n",
+            "-API_KEY=***\n+API_KEY=***\n",
+        ),
         ("export APP_TOKEN=synthetic-value", "export APP_TOKEN=***"),
         ("secret = 'synthetic value'", "secret = '***'"),
         ('api_key = "synthetic value"', 'api_key = "***"'),
@@ -208,6 +227,18 @@ def test_multiline_source_literal_keeps_line_breaks():
     assert delta_redaction.sanitize(result) == result
 
 
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
+def test_multiline_transition_keeps_following_source_at_its_line(ending):
+    source = ending.join(
+        ['# token = "old" -> """', "synthetic", "", '# """', "def run(): pass"]
+    )
+    masked = delta_redaction.sanitize(source)
+    assert masked == ending.join(
+        ['# token = "***" -> """', "***", "", '***"""', "def run(): pass"]
+    )
+    assert delta_redaction.sanitize(masked) == masked
+
+
 @pytest.mark.parametrize(
     "original",
     [
@@ -286,3 +317,38 @@ def test_url_query_mask_keeps_next_parameter_and_fragment():
     assert delta_redaction.sanitize(original) == (
         "https://example.invalid/?token=***&limit=10#section"
     )
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        "src/secret.py:3:def test():",
+        r"C:\projects\access_token.ts:132:7:export class Session {",
+        "grep: private/secret: Permission denied",
+        "rg: path/password: No such file or directory (os error 2)",
+        "def login(token: str):",
+        "services/auth.py:19:async def validate(self, password: bytes | None):",
+        "def Session.validate(token: str, key: bytes):",
+    ],
+)
+def test_source_locations_and_parameter_types_survive(original):
+    assert delta_redaction.sanitize(original) == original
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        'secret.py:3:def test(token: str = "synthetic"):',
+        'src/secret.py:7:PASSWORD="synthetic"',
+        'def login(token: str, password="synthetic"):',
+        '{"secret.py": "132:synthetic"}',
+        '{"token": "str, synthetic"}',
+        "Authorization: Bearer synthetic",
+        "token: 42:synthetic",
+    ],
+)
+def test_source_syntax_does_not_exempt_secret_values(original):
+    masked = delta_redaction.sanitize(original)
+    assert "synthetic" not in masked
+    assert "***" in masked
+    assert delta_redaction.sanitize(masked) == masked

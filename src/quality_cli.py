@@ -20,8 +20,11 @@ import pathlib
 import sys
 
 from src import config
+from src import context_cli
+from src import delta_redaction
 from src import engine
 from src import evaluation
+from src import recall
 from src import replay
 
 
@@ -71,44 +74,64 @@ def cmd_compress(args: argparse.Namespace) -> None:
 
     Args:
         args: Parsed compress options, including command_str, exit_code,
-            max_tokens, and format. The command label is never executed.
+            max_tokens, preserve, remember and format. The command label is
+            never executed.
 
     Raises:
-        SystemExit: Status 1 when the budget is exceeded, or status 2 when
-            input or configuration validation fails. Budget failures retain
+        SystemExit: Status 1 when quality checks fail, or status 2 when
+            input or configuration validation fails. Failed checks retain
             the complete compressor output.
     """
     try:
+        capture = _read_stdin()
+        compressor = engine.CompressionEngine()
         result = evaluation.evaluate(
-            engine.CompressionEngine(),
+            compressor,
             args.command_str,
-            _read_stdin(),
+            capture,
             exit_code=args.exit_code,
+            sanitize=delta_redaction.sanitize if args.remember else None,
             chars_per_token=config.get("chars_per_token"),
-            policy=evaluation.QualityPolicy(max_tokens=args.max_tokens),
+            policy=evaluation.QualityPolicy(
+                max_tokens=args.max_tokens, must_preserve=tuple(args.preserve)
+            ),
         )
     except (OSError, ValueError) as error:
         print(f"token-saver compress: {error}", file=sys.stderr)
         raise SystemExit(2) from None
+    metadata = {}
+    if args.remember:
+        context_id = recall.remember(
+            capture,
+            result.compressed,
+            redacted=compressor.last_event.get("redacted", False),
+        )
+        metadata["context_id"] = context_id
+        if args.format != "json" or context_id is None:
+            context_cli.report_capture(context_id)
     if args.format == "json":
         print(
             json.dumps(
                 {
                     "schema_version": 1,
                     "output": result.compressed,
+                    **metadata,
                     **result.report(),
                 }
             )
         )
     else:
-        sys.stdout.write(result.compressed)
-        if result.violations:
+        context_cli.write_capture(result.compressed)
+        if "max_tokens" in result.violations:
             print(
                 "token-saver: estimated output "
                 f"{result.compressed_tokens} tokens "
                 f"exceeds budget {args.max_tokens}; output retained",
                 file=sys.stderr,
             )
+        for violation in result.violations:
+            if violation.startswith("must_preserve"):
+                print(f"token-saver: {violation}", file=sys.stderr)
     if result.violations:
         raise SystemExit(1)
 
@@ -181,6 +204,16 @@ def add_quality_parsers(subparsers: argparse._SubParsersAction) -> None:
     )
     compress_parser.add_argument(
         "--max-tokens", type=non_negative_int, help="Estimated output budget"
+    )
+    compress_parser.add_argument(
+        "--preserve",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="Fail if a literal is absent from input or output (repeatable)",
+    )
+    compress_parser.add_argument(
+        "--remember", action="store_true", help="Keep a masked local snapshot"
     )
     compress_parser.set_defaults(handler=cmd_compress)
     replay_parser = subparsers.add_parser(

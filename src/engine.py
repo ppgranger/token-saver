@@ -436,7 +436,9 @@ class CompressionEngine:
         # per the guard above — so there is no risk of generic seeing
         # unredacted `output` here.
         mismatch = processor is not self._generic
-        if processor is not self._generic:
+        # A generic head/tail fallback could discard the very evidence the
+        # specialized summary was protecting. Redactions already won above.
+        if mismatch and not processor.preserve_output(command, output):
             generic_compressed = self._call_process(
                 self._generic, command, output, exit_code
             )

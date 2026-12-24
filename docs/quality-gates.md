@@ -32,6 +32,10 @@ of the existing automatic Claude Code and Antigravity hooks.
   compressed result, prints a diagnostic to stderr, and returns status `1`.
 - `--format json` returns the compressed `output`, measurements, limits and
   check verdict in a single JSON object.
+- Repeat `--preserve TEXT` for each required literal. The filter exits with
+  status 1 if any literal is missing from either the input or the output.
+  Diagnostics give the failing index and never restore masked values.
+- `--remember` opts into [Context Recall](context.md) for this input.
 
 The exit status is the **filter/check status**, not the original command's status.
 When composing a shell pipeline, capture or propagate upstream failures explicitly;
@@ -111,7 +115,8 @@ Replay reports contain case names, processor names, measurements and failed chec
 indices. They do not include command strings, captured output or required text.
 Choose non-sensitive case names and sanitize fixtures before committing them.
 `compress --format json` intentionally includes the compressed output.
-Neither command archives raw output or writes savings history.
+Neither command writes savings history. Only `compress --remember` stores
+a masked capture. Replay remains stateless.
 
 Both use the current Token-Saver configuration and installed processors. Pin the
 revision and configuration in CI for reproducibility; replay itself does not run

@@ -18,7 +18,7 @@ Handles kubectl and oc (OpenShift) commands. Supports global options (`-n`, `--n
 | `kubectl get pods` | If all pods Running/Ready (N/N match): summarizes as count. Shows only unhealthy pods in detail |
 | `kubectl get` (other resources) | Keeps header + data rows, truncates long outputs |
 | `kubectl describe` | Strips noise sections (Tolerations, Volumes mounts, QoS Class, Annotations). Keeps: Name, Namespace, Node, Status, IP, container states, Conditions, Warning events |
-| `kubectl logs` | Error-focused extraction: keeps first 10 + last 20 lines, error blocks with context |
+| `kubectl logs` | [Smart Logs](structured_log.md) for recognized incidents. Plain log fallback keeps first and last lines and error context. |
 | `kubectl top` | Passes through (already concise) |
 | `kubectl apply` | Keeps result lines (created/configured/unchanged), errors, and warnings |
 | `kubectl delete` | Keeps result lines (deleted), errors |
@@ -28,8 +28,8 @@ Handles kubectl and oc (OpenShift) commands. Supports global options (`-n`, `--n
 
 | Parameter | Default | Description |
 |---|---|---|
-| `kubectl_keep_head` | 10 | Lines kept from start of logs |
-| `kubectl_keep_tail` | 20 | Lines kept from end of logs |
+| `kubectl_keep_head` | 5 | Lines kept from start of logs |
+| `kubectl_keep_tail` | 10 | Lines kept from end of logs |
 
 ## Multi-Container Ready Detection
 

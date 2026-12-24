@@ -15,7 +15,9 @@
 import re
 
 from src import config
+from src import diagnostics
 from src.processors import base
+from src.processors import diagnostic_blocks
 from src.processors import utils
 
 # Optional git global options that may appear between 'git' and the subcommand.
@@ -31,6 +33,89 @@ _GIT_SUBCMDS = (
     r"|blame|cherry-pick|rebase|merge)"
 )
 _GIT_CMD_RE = re.compile(rf"\bgit\s+{_GIT_OPTS}{_GIT_SUBCMDS}\b")
+
+
+_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
+def _patch_end(lines: list[str], start: int) -> int | None:
+    """Validate unified hunk lengths before recording a file as complete."""
+    index = start + 1
+    while index < len(lines) and lines[index].startswith(
+        (
+            "index ",
+            "new file mode ",
+            "deleted file mode ",
+            "old mode ",
+            "new mode ",
+            "similarity index ",
+            "rename from ",
+            "rename to ",
+        )
+    ):
+        index += 1
+    if (
+        index + 2 >= len(lines)
+        or not lines[index].startswith("--- ")
+        or not lines[index + 1].startswith("+++ ")
+    ):
+        return None
+    index += 2
+    if not lines[index].startswith("@@ "):
+        return None
+    while index < len(lines) and lines[index].startswith("@@ "):
+        header = _HUNK.match(lines[index])
+        if header is None:
+            return None
+        before, after = int(header[1] or "1"), int(header[2] or "1")
+        index += 1
+        while index < len(lines) and lines[index][0] in " +-\\":
+            prefix = lines[index][0]
+            if prefix == "\\" and not lines[index].startswith(
+                "\\ No newline at end of file"
+            ):
+                return None
+            before -= int(prefix in " -")
+            after -= int(prefix in " +")
+            index += 1
+        if before or after:
+            return None
+    return index
+
+
+def _git_diff_blocks(lines: list[str]) -> list[diagnostic_blocks.Block] | None:
+    """Index complete text patches by destination path, including deletions."""
+    blocks = []
+    for index, line in enumerate(lines):
+        if not line.startswith("diff "):
+            continue
+        match = re.fullmatch(r"diff --git a/.+ b/(.+)", line.rstrip("\r\n"))
+        if not match or line.count(" b/") != 1:
+            return None
+        stop = _patch_end(lines, index)
+        if stop is None:
+            return None
+        blocks.append(
+            diagnostic_blocks.Block(index, stop, match[1], "file patch")
+        )
+    return blocks
+
+
+def _git_status_blocks(
+    lines: list[str],
+) -> list[diagnostic_blocks.Block] | None:
+    """Require one porcelain v1 status and path per line, except the branch."""
+    blocks = []
+    for index, line in enumerate(lines):
+        if line.startswith("## "):
+            continue
+        match = re.fullmatch(r"([ MADRCUT?!]{2}) (.+)", line.rstrip("\r\n"))
+        if not match or not match[1].strip():
+            return None
+        blocks.append(
+            diagnostic_blocks.Block(index, index + 1, match[2], match[1])
+        )
+    return blocks
 
 
 class GitProcessor(base.Processor):
@@ -49,6 +134,46 @@ class GitProcessor(base.Processor):
     def name(self) -> str:
         """The stable name used for processor routing and savings tracking."""
         return "git"
+
+    def diagnostics(
+        self, command: str, output: str, *, exit_code: int | None = None
+    ) -> diagnostics.Snapshot | None:
+        """Describe complete unified patches or short status records.
+
+        Args:
+            command: Git diff or status command without shell composition.
+            output: Already sanitized patch or status text.
+            exit_code: Git status, including 1 for diff --exit-code.
+
+        Returns:
+            A snapshot keyed by file path, or None for ambiguous formats.
+        """
+        args = diagnostics.command_arguments(command, ("git",))
+        if not args or "-z" in args or exit_code not in (0, 1, None):
+            return None
+        lines = output.splitlines(keepends=True)
+        if args[0] == "diff":
+            if exit_code == 1 and "--exit-code" not in args:
+                return None
+            blocks = _git_diff_blocks(lines)
+            if blocks and exit_code == 0 and "--exit-code" in args:
+                return None
+        elif (
+            args[0] == "status"
+            and exit_code != 1
+            and any(
+                arg in ("-s", "--short", "--porcelain", "--porcelain=v1")
+                for arg in args
+            )
+        ):
+            blocks = _git_status_blocks(lines)
+        else:
+            return None
+        if blocks is None or (not blocks and (lines or exit_code != 0)):
+            return None
+        return diagnostic_blocks.snapshot(
+            "git", lines, blocks, summary=f"{len(blocks)} file(s) in {args[0]}"
+        )
 
     def can_handle(self, command: str) -> bool:
         """Return whether this processor supports the supplied command.

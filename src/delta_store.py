@@ -272,6 +272,32 @@ class Store:
             ).fetchone()
         return _decode(row[0]) if row is not None else None
 
+    def get_by_prefix(self, prefix: str) -> dict[str, Any] | None:
+        """Read a snapshot only if its ID prefix is unambiguous.
+
+        Args:
+            prefix: Five to 32 lowercase hexadecimal characters.
+
+        Returns:
+            The unique matching record or None for a missing or expired ID.
+
+        Raises:
+            ValueError: Invalid prefix, ambiguous match or invalid payload.
+            sqlite3.Error: The database cannot be read or pruned.
+        """
+        if not re.fullmatch(r"[0-9a-f]{5,32}", prefix):
+            raise ValueError("Invalid snapshot ID")
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._prune()
+            rows = self._connection.execute(
+                "SELECT payload FROM snapshots WHERE run_id GLOB ? LIMIT 2",
+                (prefix + "*",),
+            ).fetchall()
+        if len(rows) > 1:
+            raise ValueError("Ambiguous snapshot ID")
+        return _decode(rows[0][0]) if rows else None
+
     def clear(self) -> int:
         """Delete all snapshots, returning the number of removed records.
 

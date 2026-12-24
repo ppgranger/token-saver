@@ -22,11 +22,13 @@ restore original text after this step.
 import re
 
 _MASK = "***"
+_COLOR = re.compile(r"\x1b\[[\d;]*m")
 _ASSIGNMENT = re.compile(
-    r"(?<![\w.-])(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,127})"
+    r"(?:(?<![\w.-])|(?<=^-))(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,127})"
     r"(?P<quote>\\?[\"'])?"
     r"(?:[ \t]*:[ \t]*(?:str|bytes)(?:[ \t]*\|[ \t]*None)?"
-    r"(?=[ \t]*=))?[ \t]*(?P<operator>[:=])(?![:=])[ \t]*"
+    r"(?=[ \t]*=))?[ \t]*(?P<operator>[:=])(?![:=])[ \t]*",
+    re.MULTILINE,
 )
 _SECRET_NAME = re.compile(
     r"(?:^|[_.-])(?:password|passwd|passphrase|token|api_?key|secret|"
@@ -39,12 +41,13 @@ _URL_PASSWORD = re.compile(
     r"[^\s/@]*@"
 )
 _TOKEN = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:"
+    r"(?:(?<![A-Za-z0-9_-])|(?<=^-))(?:"
     r"gh[pousr]_[A-Za-z0-9]{20,}|"
     r"github_pat_[A-Za-z0-9_]{20,}|"
     r"(?:AKIA|ASIA)[A-Z0-9]{16}|"
     r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
-    r")(?![A-Za-z0-9_-])"
+    r")(?![A-Za-z0-9_-])",
+    re.MULTILINE,
 )
 _PRIVATE_KEY = re.compile(
     r"(?P<begin>-----BEGIN (?P<kind>(?:[A-Z0-9]+ )?PRIVATE KEY)-----)"
@@ -55,8 +58,16 @@ _NON_NEWLINE = re.compile(r"[^\r\n]+")
 _BARE_VALUE = re.compile(r"[^\s,;\]\[{}()\"']+")
 _SOURCE_PREFIX = re.compile(r"(?i:[bruf]{1,2})(?=[\"'])")
 _ENV_ASSIGNMENT = re.compile(
-    r"[ \t]*(?:export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*"
+    r"(?:[ \t]*[+~-])?[ \t]*(?:export[ \t]+)?"
+    r"[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*"
 )
+_TRANSITION = re.compile(r"""["'][ \t]+->[ \t]+""")
+_SOURCE_LOCATION = re.compile(r"[0-9]{1,10}:")
+_SOURCE_SUFFIX = re.compile(r"\.(?:pyi?|[jt]sx?|go|rs|java|cpp|rb|php)$")
+_PARAMETER_TYPE = re.compile(
+    r"(?:str|bytes)(?:[ \t]*\|[ \t]*None)?[ \t]*(?=[,)])"
+)
+_FUNCTION_HEADER = re.compile(r"\bdef\s+[\w.]+\([^()]*$")
 
 
 def _mask_private_key(match: re.Match[str]) -> str:
@@ -143,12 +154,38 @@ def _bare_end(text: str, match: re.Match[str], start: int, end: int) -> int:
     return end
 
 
+def _is_source_syntax(text: str, match: re.Match[str]) -> bool:
+    """Distinguish source locations and parameter types from colon values.
+
+    Quoted keys, assignment defaults, headers and bare values still go
+    through the normal masking logic. Bound the lookbehind on long lines.
+    """
+    if match["operator"] != ":" or match["quote"]:
+        return False
+    start = match.start()
+    before = text[max(0, start - 512) : start]
+    prefix = before.rsplit("\n", 1)[-1].rsplit("\r", 1)[-1]
+    if _PARAMETER_TYPE.match(text, match.end()):
+        return bool(_FUNCTION_HEADER.search(prefix))
+    if prefix.startswith(("grep: ", "rg: ", "ag: ")) and text.startswith(
+        ("Permission denied", "No such file or directory"), match.end()
+    ):
+        return True
+    return bool(
+        _SOURCE_LOCATION.match(text, match.end())
+        and _SOURCE_SUFFIX.search(match["key"])
+        and (not prefix or prefix.endswith(("/", "\\")))
+    )
+
+
 def _mask_assignments(text: str) -> str:
     """Mask recognized values while retaining adjacent diagnostic content."""
-    parts = []
+    parts: list[str] = []
     cursor = 0
     for match in _ASSIGNMENT.finditer(text):
         if match.start() < cursor or not _SECRET_NAME.search(match["key"]):
+            continue
+        if _is_source_syntax(text, match):
             continue
         start = match.end()
         if "authorization" in match["key"].lower():
@@ -158,6 +195,23 @@ def _mask_assignments(text: str) -> str:
         start, end, quoted = _value_span(text, start)
         if not quoted:
             end = _bare_end(text, match, start, end)
+        # A Terraform attribute change names only its first value. The
+        # replacement may be sensitive even when the previous value was empty.
+        transition = _TRANSITION.match(text, end) if quoted else None
+        if transition:
+            new_start, new_end, _ = _value_span(text, transition.end())
+            # Outline and Recall address the original physical line numbers.
+            masked = _NON_NEWLINE.sub(_MASK, text[new_start:new_end])
+            parts.extend(
+                (
+                    text[cursor:start],
+                    _MASK,
+                    text[end:new_start],
+                    masked or _MASK,
+                )
+            )
+            cursor = new_end
+            continue
         if start == end:
             continue
         replacement = _NON_NEWLINE.sub(_MASK, text[start:end])
@@ -180,6 +234,8 @@ def sanitize(text: str) -> str:
     are unrestricted; CR/LF sequences and surrounding diagnostic lines survive.
     Unquoted environment assignment lines mask the entire remaining value,
     including spaces and punctuation; URL queries retain parameter delimiters.
+    ANSI color codes are removed before matching. Signed diff lines and
+    Terraform changes mask credentials on both sides of a change.
     Truncated ordinary quoted values are masked through their line; truncated
     triple-quoted literals and PEM blocks through the remaining input.
     Repeated calls produce the same result.
@@ -194,6 +250,8 @@ def sanitize(text: str) -> str:
         Text with recognized credential values replaced by ``***``. Unrecognized
         text is unchanged; source text is never read from another location.
     """
+    # Colored diffs can interleave presentation codes and credential names.
+    text = _COLOR.sub("", text)
     text = _PRIVATE_KEY.sub(_mask_private_key, text)
     text = _mask_assignments(text)
     text = _URL_PASSWORD.sub(lambda match: match["prefix"] + _MASK + "@", text)

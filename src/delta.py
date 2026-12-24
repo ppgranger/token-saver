@@ -64,7 +64,10 @@ def restore(payload: dict) -> tuple[diagnostics.Snapshot, int]:
     if (
         isinstance(exit_code, bool)
         or not isinstance(exit_code, int)
-        or exit_code not in (0, 1)
+        or exit_code not in (0, 1, 2)
+        or (
+            exit_code == 2 and payload.get("family") not in ("tsc", "terraform")
+        )
     ):
         raise ValueError("invalid Delta exit status")
     for key in ("family", "summary", "context"):
@@ -72,7 +75,7 @@ def restore(payload: dict) -> tuple[diagnostics.Snapshot, int]:
             raise ValueError("invalid Delta snapshot text")
     items = payload.get("diagnostics")
     passed = payload.get("passed")
-    if not isinstance(items, list) or len(items) > 500:
+    if not isinstance(items, list) or len(items) > diagnostics.MAX_DIAGNOSTICS:
         raise ValueError("invalid Delta diagnostic inventory")
     if (
         not isinstance(passed, list)
@@ -235,7 +238,9 @@ def apply(
         # A processor can mask proprietary formats unknown to Delta. Its
         # sanitized result must never be replaced using the original input.
         or engine.last_event.get("redacted", False)
-        or exit_code not in (0, 1)
+        # TypeScript can finish with diagnostics and Terraform can report a
+        # nonempty plan via status 2. Each parser verifies its own semantics.
+        or exit_code not in (0, 1, 2)
         or len(output.encode("utf-8")) > 1_000_000
         or shell_syntax.has_unquoted(
             command, ("|", "&", ";", "\n", "<", ">", "$(", "`")

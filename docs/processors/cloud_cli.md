@@ -15,6 +15,9 @@ Handles cloud provider CLI output.
 
 aws, gcloud, az (Azure CLI).
 
+Recognized `gcloud logging read` and Cloud Run log reads are routed to
+[Smart Logs](structured_log.md) before general cloud output processing.
+
 ## Strategy
 
 | Format | Strategy |

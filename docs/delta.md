@@ -1,6 +1,6 @@
 ---
 title: Delta Between Runs
-description: Compare repeated pytest and Ruff diagnostics in Claude Code, retrieve retained details, and control opt-in local snapshot storage.
+description: Compare test, lint, TypeScript, Terraform and Git output in Claude Code and retrieve details from opt-in local snapshots.
 permalink: /delta/
 nav_order: 8
 ---
@@ -115,6 +115,15 @@ place of an execution.
 |---|---|---|
 | Pytest | Complete normal text results with matching failure sections, short-summary test IDs, and run totals; `pytest -v` exposes explicit passing results. | Collection errors, interrupted runs, missing totals, ambiguous test names, inconsistent counts, altered traceback/capture modes, collection-only and setup modes. |
 | Ruff | `ruff check` full or concise text diagnostics, including current `RULE message` blocks and legacy `path:row:column: RULE message` lines, with a matching final summary. | JSON and other machine formats, fix/diff/watch modes, statistics, quiet output, redirected output files, and forced-success exit modes. |
+| Jest and Vitest | Text failures with test identities and consistent test totals, including `npx jest` and `vitest run`. | Watch mode, missing failure blocks or conflicting totals. |
+| ESLint | Stylish output with file, line, column, rule and matching counts. | Fix mode, machine formats, incomplete reports. |
+| TypeScript | Located `tsc` diagnostics with a TS code, including `npx tsc --noEmit`. | Watch mode, unlocated errors, duplicate diagnostic identities. |
+| Terraform and OpenTofu | Recognized `plan` resource changes and located errors from `plan` and `validate`. | Apply, incomplete blocks, resource totals that disagree with the plan. |
+| Git | Unified `git diff` blocks by path and short or porcelain v1 status rows. | Incomplete hunks, duplicate paths, NUL-delimited status. |
+
+For example, after a repeated `git diff`, unchanged files may appear by path
+while a newly edited file keeps its patch. A missing path does not prove a fix.
+Silent successful checks that establish an empty baseline stay silent.
 
 Simple executable paths, Python module invocations, and `uv run`, `poetry run`,
 or `pipx run` launchers can be recognized when they reach the wrapper. This does
@@ -122,8 +131,10 @@ not broaden the hook's existing command eligibility rules.
 
 Delta excludes shell chains, pipes, redirections, and substitutions, including
 pipes that ordinary compression may accept. It also declines unknown formats,
-more than 500 diagnostics, exit statuses outside `0` and `1`, and current input
-larger than **1,000,000 UTF-8 bytes**. Uncertain parsing or unavailable storage
+more than 500 diagnostics and input larger than **1,000,000 UTF-8 bytes**.
+Parsers check the actual exit status. Only TypeScript diagnostics and
+`plan -detailed-exitcode` can accept status `2` alongside the usual `0` or `1`.
+Uncertain parsing or unavailable storage
 returns ordinary compression, retaining any redaction already applied. The
 wrapper still returns the command's actual exit status.
 

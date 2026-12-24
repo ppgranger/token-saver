@@ -16,9 +16,12 @@ import json
 import re
 
 from src.processors import base
+from src.processors import structured_log
 from src.processors import utils
 
-_CLOUD_CMD_RE = re.compile(r"\b(aws|gcloud|az)\s+")
+_CLOUD_CMD_RE = re.compile(
+    rf"^(?!{structured_log.GCLOUD_READ})(?:aws|gcloud|az)\s+\S+"
+)
 
 _IMPORTANT_KEY_RE = re.compile(
     r"(?i)(error|status|state|name|id|arn|message"
@@ -30,9 +33,7 @@ class CloudCliProcessor(base.Processor):
     """Summarize JSON, table, and text responses from cloud CLIs."""
 
     priority = 39
-    hook_patterns = [
-        r"^(aws|gcloud|az)\s+\S+",
-    ]
+    hook_patterns = [_CLOUD_CMD_RE.pattern]
 
     @property
     def name(self) -> str:
@@ -48,7 +49,7 @@ class CloudCliProcessor(base.Processor):
         Returns:
             Whether the command matches this processor's supported tools.
         """
-        return bool(_CLOUD_CMD_RE.search(command))
+        return bool(_CLOUD_CMD_RE.match(re.sub(r"^\s*(?:\S*/)?", "", command)))
 
     def process(self, command: str, output: str) -> str:
         """Compress captured output according to this processor's rules.

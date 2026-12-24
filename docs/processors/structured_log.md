@@ -1,42 +1,43 @@
 ---
 title: Structured Log
-description: Processor for JSON Lines log output from log tailing tools.
+description: Group repeated service incidents from Cloud Run, Cloud Logging, Stern and Kubetail while keeping status codes, time ranges and traces.
 permalink: /processors/structured_log/
 parent: Processors
 ---
 
-# Structured Log Processor
+# Smart Logs
 
-**File:** `src/processors/structured_log.py` | **Priority:** 45 | **Name:** `structured_log`
+The `structured_log` processor (priority 45) recognizes `stern`, `kubetail`,
+`gcloud logging read` and `gcloud run [services|jobs] logs read`. For Cloud
+Logging, use JSON output to expose nested request and resource fields.
+The Docker and Kubernetes processors also use Smart Logs for recognized
+incidents in `docker logs`, `docker compose logs` and `kubectl logs`.
 
-Processor for JSON Lines log output from log tailing tools.
+## Example
 
-## Supported Commands
+```bash
+token-saver compress 'gcloud logging read --format=json' --preserve 502 --preserve t2 <<'LOG'
+{"severity":"ERROR","service":"api","message":"upstream","httpRequest":{"status":502},"timestamp":"2026-03-01T04:05:00Z","trace":"t1"}
+{"severity":"ERROR","service":"api","message":"upstream","httpRequest":{"status":502},"timestamp":"2026-03-01T04:05:11Z","trace":"t2"}
+LOG
+```
 
-stern, kubetail.
+```text
+2 log entries:
+  error: 2
+Errors (2):
+  2x [ERROR] service=api status=502 upstream 2026-03-01T04:05:00Z..2026-03-01T04:05:11Z trace=t1 trace=t2
+```
 
-## Strategy
+The processor accepts JSON arrays, JSON Lines and recognized timestamped
+text. Matching incidents share a signature including available service,
+severity, HTTP status, request details and message. A different service or
+status starts another group. Counts refer to observed entries. The period
+uses the earliest and latest comparable timestamps, and distinct trace,
+span and request identifiers are kept for recognized incidents.
 
-| Content Type | Strategy |
-|---|---|
-| **JSON Lines (>50% valid JSON)** | Parse each JSON object. Group entries by log level (error/warn/info/debug/trace). Show count per level. Extract and display error messages (up to 10). Detect level from common keys: `level`, `severity`, `log_level`, `lvl` |
-| **Non-JSON output** | Fall back to log compression (head/tail with error preservation) |
-
-## Level Detection
-
-Checks these JSON keys in order: `level`, `severity`, `log_level`, `loglevel`, `lvl`, `log.level`. Falls back to regex matching on message content for `ERROR`/`WARN` patterns.
-
-## Message Extraction
-
-Checks these JSON keys in order: `msg`, `message`, `text`, `log`, `body`. Truncates messages longer than 200 characters.
-
-## Configuration
-
-| Parameter | Default | Description |
-|---|---|---|
-| kubectl_keep_head | 5 | Lines to keep from start (non-JSON fallback) |
-| kubectl_keep_tail | 10 | Lines to keep from end (non-JSON fallback) |
-
-## Future Use
-
-This processor can be activated via `chain_to` from other processors for outputs that contain embedded JSON Lines.
+Ordinary events may be reduced to level counts. Unrecognized mixed lines
+remain visible. Use JSON for structured fields, since free-form text can be
+ambiguous. The plain log fallback uses `kubectl_keep_head` (5) and
+`kubectl_keep_tail` (10). A summary that cannot safely reduce the capture
+can leave the masked text intact.

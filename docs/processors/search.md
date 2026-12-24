@@ -1,30 +1,45 @@
 ---
 title: Search
-description: Handles search tool output.
+description: Find likely declarations and errors before sampled references in ripgrep, grep and ag output.
 permalink: /processors/search/
 parent: Processors
 ---
 
-# Search Processor
+# Smart Search
 
-**File:** `src/processors/search.py` | **Priority:** 35 | **Name:** `search`
+The `search` processor (priority 35) handles `rg`, `grep`, `ag`, `fd` and
+`fdfind`. It looks for declarations and diagnostics before sampling ordinary
+references. For example, a definition after 40 calls remains visible with
+its path and line number.
 
-Handles search tool output.
+```bash
+rg -n --no-heading login src | token-saver compress 'rg -n login src' --preserve 'def login'
+```
 
-## Supported Commands
+A representative excerpt from a long search looks like this.
 
-grep -r, rg (ripgrep), ag (the silver searcher), fd, fdfind.
+```text
+41 matches across 1 file:
+Definitions and diagnostics:
+src/auth.py:121:def login(user):
+Other hits:
+src/auth.py: (40 matches)
+  1:login(user)
+  2:login(user)
+  3:login(user)
+  ... (37 more)
+```
 
-## Strategy
+Recognition is line-based. Multiline or unfamiliar syntax can be missed.
+Short results and explicit `--heading` or `--json` formats pass through after
+masking. For more than 30 files of ordinary references, the processor groups
+by directory and samples up to three files per directory. `fd` and `fdfind`
+use directory grouping for path lists. Binary-match notices may be omitted.
 
-| Tool | Strategy |
-|---|---|
-| `grep`/`rg`/`ag` | Groups results by file. If a file has > 3 matches: shows first 3 + count. If > 20 files match: shows first 20 + remaining count. Strips binary file warnings. Summary: `342 matches across 47 files`. Short output (< 20 lines) passes through |
-| `fd`/`fdfind` | Groups files by directory. If > 10 files per directory: shows extension breakdown. If > 5: shows first 3 + count. Short output (< 20 lines) passes through |
-
-## Configuration
-
-| Parameter | Default | Description |
+| Parameter | Default | Scope |
 |---|---|---|
-| `search_max_per_file` | 3 | Max match lines shown per file |
-| `search_max_files` | 20 | Max files shown before truncation |
+| `search_max_per_file` | 3 | Sampled references per file |
+| `search_max_files` | 15 | Files or directories in the sample |
+
+Recognized declarations and critical lines are outside those quotas. Use
+[Context Recall](../context.md) to retrieve omitted matches from a saved search.

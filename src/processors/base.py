@@ -39,6 +39,8 @@ class Processor(abc.ABC):
         hook_patterns: Anchored command patterns exposed to platform hooks.
         chain_to: Optional processor name or ordered names to run afterward.
         handles_failure: Whether failed-command output can be compressed safely.
+        preserve_on_mismatch: Keep the original instead of generic truncation
+            when size thresholds reject a specialized summary.
         wants_exit_code: Whether process accepts the optional exit_code keyword.
         name: Stable identifier used for routing, configuration, and tracking.
     """
@@ -46,6 +48,7 @@ class Processor(abc.ABC):
     priority: int = 50
     hook_patterns: list[str] = []
     chain_to: str | list[str] | None = None
+    preserve_on_mismatch: bool = False
 
     #: Whether this processor is safe to run on the output of a *failed*
     #: command (non-zero exit code).
@@ -63,6 +66,22 @@ class Processor(abc.ABC):
     #: tests/test_precision.py enforces the claim: every processor with
     #: ``handles_failure = True`` must keep the error lines of a failing run.
     handles_failure: bool = False
+
+    def preserve_output(self, command: str, output: str) -> bool:
+        """Decide whether generic truncation could lose protected evidence.
+
+        Override this for processors that only protect some subcommands.
+        This decision applies after the engine has accepted all redactions.
+
+        Args:
+            command: Original command label.
+            output: Input to the rejected non-redacting transformation.
+
+        Returns:
+            True to keep the input intact if the summary misses its size gate.
+        """
+        del command, output
+        return self.preserve_on_mismatch
 
     def redacted_secrets(self, command: str, output: str) -> bool:
         """True if ``process(command, output)`` will redact secrets from output.

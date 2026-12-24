@@ -16,6 +16,7 @@ import re
 
 from src import config
 from src.processors import base
+from src.processors import structured_log
 from src.processors import utils
 
 # Optional kubectl global options that may appear before the subcommand.
@@ -69,6 +70,15 @@ class KubectlProcessor(base.Processor):
         m = _KUBECTL_CMD_RE.search(command)
         return m.group(2) if m else None
 
+    def preserve_output(self, command: str, output: str) -> bool:
+        """Protect log evidence when a size gate declines the summary."""
+        return self._get_subcmd(command) == "logs"
+
+    def redacted_secrets(self, command: str, output: str) -> bool:
+        """Protect masked log credentials without changing other commands."""
+        logs = self._get_subcmd(command) == "logs"
+        return logs and structured_log.masks_credentials(output)
+
     def process(self, command: str, output: str) -> str:
         """Compress captured output according to this processor's rules.
 
@@ -86,7 +96,7 @@ class KubectlProcessor(base.Processor):
         if subcmd == "describe":
             return self._process_describe(output)
         if subcmd == "logs":
-            return self._process_logs(output)
+            return structured_log.summarize(output, fallback=self._process_logs)
         if subcmd in ("get", "top"):
             return self._process_get(output)
         if subcmd in ("apply", "delete", "create"):
