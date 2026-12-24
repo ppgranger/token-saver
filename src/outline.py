@@ -149,6 +149,9 @@ def describe(source: str, *, symbol: str | None = None) -> str:
     try:
         if len(source.encode("utf-8")) > MAX_SOURCE_BYTES:
             raise ValueError("Python source exceeds size limit")
+        # Python 3.10 reports NULs as ValueError instead of SyntaxError.
+        if "\x00" in source:
+            raise ValueError("invalid Python source")
         source = source.removeprefix("\ufeff").replace("\r\n", "\n")
         source = source.replace("\r", "\n")
         # Parser warnings can include excerpts from the unmasked source.
