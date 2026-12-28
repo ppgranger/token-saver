@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class Compressor(Protocol):
@@ -145,6 +148,7 @@ def evaluate(
     policy: QualityPolicy | None = None,
     exit_code: int | None = None,
     chars_per_token: float = 4,
+    sanitize: Callable[[str], str] | None = None,
 ) -> Evaluation:
     """Measure compression and check user-supplied preservation requirements.
 
@@ -155,6 +159,8 @@ def evaluate(
         policy: Limits to check, or None to collect measurements without limits.
         exit_code: Captured command status, or None when unknown.
         chars_per_token: Positive, finite character-to-token estimation ratio.
+        sanitize: Optional masking before compression. Input measurements and
+            required-literal checks still refer to the original capture.
 
     Returns:
         The compressor's output, estimated savings, and policy verdict. A
@@ -176,9 +182,41 @@ def evaluate(
     if not finite:
         raise ValueError("chars_per_token must be a positive finite number")
     policy = policy or QualityPolicy()
+    prepared = sanitize(output) if sanitize is not None else output
     compressed, processor, changed = engine.compress(
-        command, output, exit_code=exit_code
+        command, prepared, exit_code=exit_code
     )
+    return measure(
+        output,
+        compressed,
+        processor,
+        changed or prepared != output,
+        policy,
+        chars_per_token,
+    )
+
+
+def measure(
+    output: str,
+    compressed: str,
+    processor: str,
+    changed: bool,
+    policy: QualityPolicy,
+    chars_per_token: float,
+) -> Evaluation:
+    """Check the final displayed text after choosing a preview or a reference.
+
+    Args:
+        output: Original unmodified text.
+        compressed: Final masked output.
+        processor: Name selected during routing.
+        changed: Whether the transformation was accepted.
+        policy: Budget checks and required strings.
+        chars_per_token: Validated positive estimate ratio.
+
+    Returns:
+        An evaluation with measurements and checks on the actual response.
+    """
     original_tokens = math.ceil(len(output) / chars_per_token)
     compressed_tokens = math.ceil(len(compressed) / chars_per_token)
     savings = (

@@ -32,6 +32,7 @@ from src import delta_redaction
 from src import delta_store
 from src import diagnostics
 from src import shell_syntax
+from src.processors import critical
 
 if TYPE_CHECKING:
     from src import core
@@ -64,7 +65,10 @@ def restore(payload: dict) -> tuple[diagnostics.Snapshot, int]:
     if (
         isinstance(exit_code, bool)
         or not isinstance(exit_code, int)
-        or exit_code not in (0, 1)
+        or exit_code not in (0, 1, 2)
+        or (
+            exit_code == 2 and payload.get("family") not in ("tsc", "terraform")
+        )
     ):
         raise ValueError("invalid Delta exit status")
     for key in ("family", "summary", "context"):
@@ -72,7 +76,7 @@ def restore(payload: dict) -> tuple[diagnostics.Snapshot, int]:
             raise ValueError("invalid Delta snapshot text")
     items = payload.get("diagnostics")
     passed = payload.get("passed")
-    if not isinstance(items, list) or len(items) > 500:
+    if not isinstance(items, list) or len(items) > diagnostics.MAX_DIAGNOSTICS:
         raise ValueError("invalid Delta diagnostic inventory")
     if (
         not isinstance(passed, list)
@@ -235,7 +239,9 @@ def apply(
         # A processor can mask proprietary formats unknown to Delta. Its
         # sanitized result must never be replaced using the original input.
         or engine.last_event.get("redacted", False)
-        or exit_code not in (0, 1)
+        # TypeScript can finish with diagnostics and Terraform can report a
+        # nonempty plan via status 2. Each parser verifies its own semantics.
+        or exit_code not in (0, 1, 2)
         or len(output.encode("utf-8")) > 1_000_000
         or shell_syntax.has_unquoted(
             command, ("|", "&", ";", "\n", "<", ">", "$(", "`")
@@ -262,6 +268,19 @@ def apply(
         snapshot = engine.diagnostics(command, sanitized, exit_code=exit_code)
         if snapshot is None:
             return safe_fallback
+        # A new failure can appear outside a tool's named diagnostics (for
+        # example, an unhandled rejection after the Vitest report). A shorter
+        # ordinary result may omit it even when every named test is unchanged.
+        # Use the sanitized capture as the fallback, including on store errors.
+        if critical.missing_critical(
+            snapshot.context, safe_fallback.compressed
+        ):
+            safe_fallback = safe_fallback._replace(
+                compressed=sanitized,
+                compressed_len=len(sanitized),
+                was_compressed=sanitized != output,
+                is_mismatch=False,
+            )
         payload = dataclasses.asdict(snapshot)
         payload.update(schema=_SCHEMA, exit_code=exit_code)
         # Validate the same JSON representation used by the storage adapter.

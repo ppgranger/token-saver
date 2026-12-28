@@ -16,12 +16,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import sys
 
+from src import budget
 from src import config
+from src import context_cli
+from src import delta_redaction
 from src import engine
 from src import evaluation
+from src import recall
 from src import replay
 
 
@@ -66,49 +71,120 @@ def _read_stdin() -> str:
     return data.decode("utf-8")
 
 
+def _preview(
+    args: argparse.Namespace,
+    capture: str,
+    result: evaluation.Evaluation,
+    redacted: bool,
+) -> tuple[evaluation.Evaluation, dict]:
+    """Apply the soft target only after securing any needed full snapshot."""
+    remember = args.remember or bool(args.session)
+    text = result.compressed
+    safe = ""
+    if remember and not redacted and config.get("enabled"):
+        safe = delta_redaction.sanitize(capture)
+    metadata: dict = {}
+    if args.budget is not None and config.get("enabled"):
+        text = budget.preview(
+            text,
+            capture=safe,
+            tokens=args.budget,
+            ratio=result.chars_per_token,
+            required=result.policy.must_preserve,
+            failed=bool(args.exit_code),
+        )
+    if remember:
+        saved = recall.retain(
+            safe,
+            text,
+            session=args.session or os.environ.get("TOKEN_SAVER_SESSION", ""),
+            command=args.command_str,
+            status=args.exit_code,
+            reuse=bool(args.session) and not args.preserve and safe == capture,
+        )
+        metadata["context_id"] = saved.context_id
+        if not saved.context_id:
+            text = result.compressed
+        if args.session:
+            metadata["reused"] = saved.repeated is not None
+            text = saved.repeated or text
+        if args.format != "json" or not saved.context_id:
+            context_cli.report_capture(saved.context_id)
+    if text != result.compressed:
+        result = evaluation.measure(
+            capture,
+            text,
+            result.processor,
+            text != capture,
+            result.policy,
+            result.chars_per_token,
+        )
+    if args.budget is not None:
+        overflow = result.compressed_tokens > args.budget
+        metadata.update(budget=args.budget, budget_exceeded=overflow)
+        if overflow and args.format != "json":
+            print("Soft budget exceeded. Output retained.", file=sys.stderr)
+    return result, metadata
+
+
 def cmd_compress(args: argparse.Namespace) -> None:
     """Compress stdin and write the requested text or JSON representation.
 
     Args:
         args: Parsed compress options, including command_str, exit_code,
-            max_tokens, and format. The command label is never executed.
+            max_tokens, preserve, remember and format. The command label is
+            never executed.
 
     Raises:
-        SystemExit: Status 1 when the budget is exceeded, or status 2 when
-            input or configuration validation fails. Budget failures retain
+        SystemExit: Status 1 when quality checks fail, or status 2 when
+            input or configuration validation fails. Failed checks retain
             the complete compressor output.
     """
     try:
+        capture = _read_stdin()
+        compressor = engine.CompressionEngine()
         result = evaluation.evaluate(
-            engine.CompressionEngine(),
+            compressor,
             args.command_str,
-            _read_stdin(),
+            capture,
             exit_code=args.exit_code,
+            sanitize=delta_redaction.sanitize
+            if args.remember or args.session
+            else None,
             chars_per_token=config.get("chars_per_token"),
-            policy=evaluation.QualityPolicy(max_tokens=args.max_tokens),
+            policy=evaluation.QualityPolicy(
+                max_tokens=args.max_tokens, must_preserve=tuple(args.preserve)
+            ),
         )
     except (OSError, ValueError) as error:
         print(f"token-saver compress: {error}", file=sys.stderr)
         raise SystemExit(2) from None
+    result, metadata = _preview(
+        args, capture, result, compressor.last_event.get("redacted", False)
+    )
     if args.format == "json":
         print(
             json.dumps(
                 {
                     "schema_version": 1,
                     "output": result.compressed,
+                    **metadata,
                     **result.report(),
                 }
             )
         )
     else:
-        sys.stdout.write(result.compressed)
-        if result.violations:
+        context_cli.write_capture(result.compressed)
+        if "max_tokens" in result.violations:
             print(
                 "token-saver: estimated output "
                 f"{result.compressed_tokens} tokens "
                 f"exceeds budget {args.max_tokens}; output retained",
                 file=sys.stderr,
             )
+        for violation in result.violations:
+            if violation.startswith("must_preserve"):
+                print(f"token-saver: {violation}", file=sys.stderr)
     if result.violations:
         raise SystemExit(1)
 
@@ -181,6 +257,24 @@ def add_quality_parsers(subparsers: argparse._SubParsersAction) -> None:
     )
     compress_parser.add_argument(
         "--max-tokens", type=non_negative_int, help="Estimated output budget"
+    )
+    compress_parser.add_argument(
+        "--preserve",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="Fail if a literal is absent from input or output (repeatable)",
+    )
+    compress_parser.add_argument(
+        "--remember", action="store_true", help="Keep a masked local snapshot"
+    )
+    compress_parser.add_argument(
+        "--budget", type=non_negative_int, help="Adapt to a soft token target"
+    )
+    compress_parser.add_argument(
+        "--session",
+        type=context_cli.session_name,
+        help="Save and reference repeated output within this session",
     )
     compress_parser.set_defaults(handler=cmd_compress)
     replay_parser = subparsers.add_parser(

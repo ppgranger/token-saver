@@ -14,7 +14,9 @@
 
 import re
 
+from src import diagnostics
 from src.processors import base
+from src.processors import diagnostic_blocks
 
 # Case-sensitive on purpose: 'error'/'Error'/'ERROR' as literal tokens.
 # IGNORECASE would fold this into the same trap CRITICAL_RE's global
@@ -40,6 +42,57 @@ def _is_error_line(stripped: str) -> bool:
         return False
     return bool(
         _ERROR_RE.search(stripped) or _BUILD_FAILURE_RE.search(stripped)
+    )
+
+
+_TSC_LOCATION = re.compile(
+    r"^(.+?)(?:\((\d+),(\d+)\):|:(\d+):(\d+) -) error (TS\d+): (.+)$"
+)
+
+
+def _tsc_snapshot(
+    output: str, exit_code: int | None
+) -> diagnostics.Snapshot | None:
+    """Keep indented type chains, source excerpts and any compiler totals."""
+    if exit_code not in (0, 1, 2, None):
+        return None
+    if not output.strip() and exit_code == 0:
+        return diagnostics.Snapshot("tsc", "No diagnostics", ())
+    lines = output.splitlines(keepends=True)
+    blocks: list[diagnostic_blocks.Block] = []
+    summary_index = None
+    index = 0
+    while index < len(lines):
+        line = lines[index].rstrip("\r\n")
+        total = re.match(r"^Found (\d+) errors?\b", line)
+        if total:
+            if summary_index is not None or len(blocks) != int(total[1]):
+                return None
+            summary_index = index
+        location = _TSC_LOCATION.fullmatch(line)
+        if not location:
+            if re.search(r"\berror TS\d+:", line):
+                return None
+            index += 1
+            continue
+        if summary_index is not None or exit_code == 0:
+            return None
+        path, row, col, alt_row, alt_col, code, message = location.groups()
+        identifier = f"{path}:{row or alt_row}:{col or alt_col}:{code}"
+        stop = index + 1
+        while stop < len(lines) and re.match(r"^(?:\s|\d+\s)", lines[stop]):
+            stop += 1
+        blocks.append(
+            diagnostic_blocks.Block(index, stop, identifier, message[:100])
+        )
+        index = stop
+    if not blocks:
+        return None
+    summary = f"{len(blocks)} TypeScript diagnostics"
+    if summary_index is not None:
+        summary = lines[summary_index].strip()
+    return diagnostic_blocks.snapshot(
+        "tsc", lines, blocks, summary=summary, summary_index=summary_index
     )
 
 
@@ -80,6 +133,26 @@ class BuildOutputProcessor(base.Processor):
     def name(self) -> str:
         """The stable name used for processor routing and savings tracking."""
         return "build"
+
+    def diagnostics(
+        self, command: str, output: str, *, exit_code: int | None = None
+    ) -> diagnostics.Snapshot | None:
+        """Parse TypeScript errors with locations in plain text.
+
+        Args:
+            command: Direct tsc or npx tsc invocation.
+            output: Complete sanitized compiler output.
+            exit_code: Compiler status, including 2 for emitted diagnostics.
+
+        Returns:
+            Unambiguous diagnostics, or None for other builds or watch mode.
+        """
+        arguments = diagnostic_blocks.node_arguments(command, "tsc")
+        if arguments is None or any(
+            arg in ("--watch", "-w", "--build", "-b") for arg in arguments
+        ):
+            return None
+        return _tsc_snapshot(output, exit_code)
 
     def can_handle(self, command: str) -> bool:
         # Exclude package listing commands (handled by PackageListProcessor)

@@ -17,6 +17,7 @@ import re
 from src import config
 from src import diagnostics
 from src.processors import base
+from src.processors import diagnostic_blocks
 
 _PYTEST_TOTALS = re.compile(
     r"^(?:=+\s*)?(?P<counts>\d+ "
@@ -311,6 +312,112 @@ def _pytest_snapshot(
     )
 
 
+_JEST_TOTALS = re.compile(r"Tests:\s+(.+)\b(\d+) total$")
+_VITEST_TOTALS = re.compile(r"Tests\s+(.+)\((\d+)\)$")
+_UNHANDLED = re.compile(
+    r"^(?:[⎯─]+\s+)?Unhandled (?:Errors?|Rejection|Exception)\b"
+)
+
+
+def _js_failures(
+    lines: list[str], family: str
+) -> list[diagnostic_blocks.Block] | None:
+    """Locate Jest test bullets or Vitest FAIL blocks, including the stack."""
+    starts: list[tuple[int, str]] = []
+    suite = ""
+    for index, line in enumerate(lines):
+        text = line.strip()
+        if family == "jest":
+            header = re.match(r"^(FAIL|PASS)\s+(.+)", text)
+            if header:
+                suite = re.sub(r" \([\d.]+ s\)$", "", header[2])
+                if header[1] == "PASS":
+                    suite = ""
+            elif text.startswith("● ") and text != "● Console":
+                if not suite:
+                    return None
+                starts.append((index, f"{suite} > {text[2:]}"))
+        else:
+            failure = re.fullmatch(r"FAIL\s+(.+ > .+)", text)
+            if failure:
+                starts.append((index, failure[1]))
+    blocks = []
+    for index, identifier in starts:
+        stop = index + 1
+        summary = ""
+        while stop < len(lines):
+            line = lines[stop]
+            text = line.strip()
+            if _UNHANDLED.match(text) or re.match(
+                r"^(?:● |FAIL\s|PASS\s|Tests:|Test Suites:|Test Files\s|"
+                r"Tests\s+\d+|Snapshots:|Time:|Ran all |[⎯─]{2,})",
+                text,
+            ):
+                break
+            if family == "jest" and text and not line[0].isspace():
+                break
+            if text and not summary:
+                summary = text[:100]
+            stop += 1
+        if not summary:
+            return None
+        blocks.append(diagnostic_blocks.Block(index, stop, identifier, summary))
+    return blocks
+
+
+def _js_snapshot(
+    command: str, output: str, exit_code: int | None
+) -> diagnostics.Snapshot | None:
+    """Require matching totals even when Vitest writes failures to stderr."""
+    if exit_code not in (0, 1, None):
+        return None
+    for family in ("jest", "vitest"):
+        arguments = diagnostic_blocks.node_arguments(command, family)
+        if arguments is not None:
+            break
+    else:
+        return None
+    if any(
+        arg.startswith(("--watch", "--update", "--reporter", "--json"))
+        or arg in ("-w", "-u")
+        for arg in arguments
+    ):
+        return None
+    lines = output.splitlines(keepends=True)
+    summaries = []
+    pattern = _JEST_TOTALS if family == "jest" else _VITEST_TOTALS
+    for index, line in enumerate(lines):
+        # A totals row is short. Skip long source quotations or stack frames
+        # before matching repeated numeric count fields.
+        if len(line) > 512:
+            continue
+        match = pattern.fullmatch(line.strip())
+        if match:
+            summaries.append((index, match))
+    if len(summaries) != 1:
+        return None
+    total_index, total = summaries[0]
+    counts = re.findall(
+        r"(\d+) (?:failed|passed|skipped|todo|pending)", total[1]
+    )
+    if not counts or sum(map(int, counts)) != int(total[2]):
+        return None
+    failure = re.search(r"(\d+) failed", total[1])
+    failed = int(failure[1]) if failure else 0
+    if exit_code is not None and bool(failed) != bool(exit_code):
+        return None
+    blocks = _js_failures(lines, family)
+    if blocks is None or len(blocks) != failed:
+        return None
+    return diagnostic_blocks.snapshot(
+        family,
+        lines,
+        blocks,
+        summary=lines[total_index].strip(),
+        summary_index=total_index,
+    )
+
+
 class TestOutputProcessor(base.Processor):
     """Summarize test runs while retaining failure blocks and totals."""
 
@@ -338,10 +445,10 @@ class TestOutputProcessor(base.Processor):
     def diagnostics(
         self, command: str, output: str, *, exit_code: int | None = None
     ) -> diagnostics.Snapshot | None:
-        """Describe complete pytest failures without shortening their details.
+        """Describe pytest, Jest or Vitest failures with complete details.
 
         Args:
-            command: Simple pytest invocation, including supported launchers.
+            command: Test command, including supported launchers.
             output: Complete, already-sanitized captured output.
             exit_code: Actual command status, if known.
 
@@ -349,7 +456,9 @@ class TestOutputProcessor(base.Processor):
             A snapshot retaining warnings and unknown text, or None for
             unsupported tools, ambiguous identities, or incomplete output.
         """
-        return _pytest_snapshot(command, output, exit_code)
+        return _pytest_snapshot(command, output, exit_code) or _js_snapshot(
+            command, output, exit_code
+        )
 
     def can_handle(self, command: str) -> bool:
         """Return whether this processor supports the supplied command.
@@ -694,8 +803,16 @@ class TestOutputProcessor(base.Processor):
         failure_buffer: list[str] = []
         consecutive_blanks = 0
 
-        for line in lines:
+        for index, line in enumerate(lines):
             stripped = line.strip()
+
+            # Unhandled failures are separate from test failures and can be
+            # emitted even when no parseable summary or test ID is available.
+            if _UNHANDLED.match(stripped):
+                result.extend(self._truncate_traceback(failure_buffer))
+                failure_buffer = []
+                result.extend(lines[index:])
+                break
 
             # Capture failure blocks
             if re.search(r"\bFAIL\b", line) and not re.match(

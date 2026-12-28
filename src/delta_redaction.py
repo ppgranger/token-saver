@@ -22,12 +22,28 @@ restore original text after this step.
 import re
 
 _MASK = "***"
-_ASSIGNMENT = re.compile(
-    r"(?<![\w.-])(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,127})"
-    r"(?P<quote>\\?[\"'])?"
-    r"(?:[ \t]*:[ \t]*(?:str|bytes)(?:[ \t]*\|[ \t]*None)?"
-    r"(?=[ \t]*=))?[ \t]*(?P<operator>[:=])(?![:=])[ \t]*"
+_COLOR = re.compile(r"\x1b\[[\d;]*m")
+_PYTHON_TYPE = (
+    r"(?:(?:typing\.)?(?:Optional|Final|ClassVar)"
+    r"\[[ \t]*(?:str|bytes)[ \t]*\]|(?:typing\.)?Final|"
+    r"(?:str|bytes)(?:[ \t]*\|[ \t]*None)?)"
 )
+# Only skip known types followed by an assignment. A free-form type pattern
+# could consume the actual value of a header or an unquoted YAML credential.
+_BINDING_TYPE = (
+    rf"(?:{_PYTHON_TYPE}|(?:typing\.)?(?:Final|ClassVar)"
+    rf"\[[ \t]*{_PYTHON_TYPE}[ \t]*\]"
+    r"|string(?:[ \t]*\|[ \t]*(?:null|undefined)){0,2}"
+    r"|String|&[ \t]*(?:'[A-Za-z_]\w{0,31}[ \t]+)?str)"
+)
+_ASSIGNMENT = re.compile(
+    r"(?:(?<![\w.-])|(?<=^-))(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,127})"
+    r"(?P<quote>\\?[\"'])?"
+    rf"(?:(?:[ \t]*:[ \t]*{_BINDING_TYPE}|[ \t]+string)"
+    r"(?=[ \t]*=(?![:=])))?[ \t]*(?P<operator>:=|[:=])(?![:=])[ \t]*",
+    re.MULTILINE,
+)
+_CAMEL_CASE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _SECRET_NAME = re.compile(
     r"(?:^|[_.-])(?:password|passwd|passphrase|token|api_?key|secret|"
     r"authorization|access_?key|private_?key|credentials?)(?:$|[_.-])",
@@ -39,12 +55,13 @@ _URL_PASSWORD = re.compile(
     r"[^\s/@]*@"
 )
 _TOKEN = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:"
+    r"(?:(?<![A-Za-z0-9_-])|(?<=^-))(?:"
     r"gh[pousr]_[A-Za-z0-9]{20,}|"
     r"github_pat_[A-Za-z0-9_]{20,}|"
     r"(?:AKIA|ASIA)[A-Z0-9]{16}|"
     r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
-    r")(?![A-Za-z0-9_-])"
+    r")(?![A-Za-z0-9_-])",
+    re.MULTILINE,
 )
 _PRIVATE_KEY = re.compile(
     r"(?P<begin>-----BEGIN (?P<kind>(?:[A-Z0-9]+ )?PRIVATE KEY)-----)"
@@ -54,9 +71,35 @@ _PRIVATE_KEY = re.compile(
 _NON_NEWLINE = re.compile(r"[^\r\n]+")
 _BARE_VALUE = re.compile(r"[^\s,;\]\[{}()\"']+")
 _SOURCE_PREFIX = re.compile(r"(?i:[bruf]{1,2})(?=[\"'])")
-_ENV_ASSIGNMENT = re.compile(
-    r"[ \t]*(?:export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*"
+_RUST_LITERAL = re.compile(r'b?r(#{1,255})"')
+# These forms contain a literal beyond the first bare word. Mask the rest
+# of the value instead of interpreting its type metadata or expression.
+_COMPLEX_ANNOTATION = re.compile(
+    r"[A-Za-z_][\w.]{0,95}\[[^\r\n=]{1,256}\][ \t]*=(?!=)"
 )
+_COMPLEX_VALUE = re.compile(
+    r"(?:process|import\.meta)\.env\.[\w$]{1,128}[ \t]*(?:\|\||\?\?)"
+)
+_ENV_ASSIGNMENT = re.compile(
+    r"(?:[ \t]*[+~-])?[ \t]*(?:export[ \t]+)?"
+    r"[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*"
+)
+_TRANSITION = re.compile(r"""["'][ \t]+->[ \t]+""")
+_HEREDOC = re.compile(
+    r"(?:[^\r\n]*?->[ \t]+)?<<-?([A-Za-z_][\w-]*)[ \t]*(?=[\r\n]|\Z)"
+)
+_PARENTHESIS = re.compile(r"(?:(?:String::from|\[\]byte)[ \t]*)?\([ \t\r\n]*")
+_ADJACENT = re.compile(r"[ \t]*(?:\+[ \t]*)?(?:\\\r?\n[ \t]*)?")
+_GROUPED = re.compile(r"[ \t\r\n]*(?:\+[ \t\r\n]*)?")
+_SOURCE_LOCATION = re.compile(r"[0-9]{1,10}:")
+_SOURCE_SUFFIX = re.compile(
+    r"\.(?:pyi?|[jt]sx?|go|rs|java|cpp|rb|php|ya?ml|toml|json|env|ini)$"
+)
+_SEARCH_PREFIX = re.compile(
+    r"(?:[a-zA-Z]:[\\/])?[^:\r\n]+\.\w+:(?:\d+:){0,2}[ \t]*"
+)
+_PARAMETER_TYPE = re.compile(rf"{_PYTHON_TYPE}[ \t]*(?=[,)])")
+_FUNCTION_HEADER = re.compile(r"\bdef\s+[\w.]+\([^()]*$")
 
 
 def _mask_private_key(match: re.Match[str]) -> str:
@@ -75,7 +118,8 @@ def _quoted_end(text: str, start: int, quote: str) -> int:
     lines and are masked through the end of the input when unterminated.
     """
     index = start
-    while index < len(text) and (len(quote) == 3 or text[index] not in "\r\n"):
+    multiline = len(quote) == 3 or quote == "`"
+    while index < len(text) and (multiline or text[index] not in "\r\n"):
         if text[index] == "\\":
             end = index + 1
             while end < len(text) and text[end] == "\\":
@@ -98,8 +142,13 @@ def _quoted_end(text: str, start: int, quote: str) -> int:
     return index
 
 
-def _value_span(text: str, start: int) -> tuple[int, int, bool]:
-    """Return a value's content bounds and whether quotes surround it."""
+def _value_span(text: str, start: int) -> tuple[int, int, int]:
+    """Return content bounds and quote width, zero for an unquoted value."""
+    raw = _RUST_LITERAL.match(text, start)
+    if raw:
+        delimiter = '"' + raw[1]
+        end = text.find(delimiter, raw.end())
+        return raw.end(), len(text) if end < 0 else end, len(delimiter)
     quote = ""
     prefix = _SOURCE_PREFIX.match(text, start)
     if prefix:
@@ -108,13 +157,41 @@ def _value_span(text: str, start: int) -> tuple[int, int, bool]:
         quote = text[start : start + 3]
     elif text.startswith(('\\"', "\\'"), start):
         quote = text[start : start + 2]
-    elif text.startswith(('"', "'"), start):
+    elif text.startswith(('"', "'", "`"), start):
         quote = text[start]
     if quote:
         start += len(quote)
-        return start, _quoted_end(text, start, quote), True
+        return start, _quoted_end(text, start, quote), len(quote)
     value = _BARE_VALUE.match(text, start)
-    return start, value.end() if value else start, False
+    return start, value.end() if value else start, 0
+
+
+def _heredoc_end(text: str, opener: re.Match[str]) -> int:
+    """Consume sensitive Terraform blocks through the named end or EOF."""
+    for line in _NON_NEWLINE.finditer(text, opener.end()):
+        marker = line.group().strip()
+        if marker == opener[1] or marker.startswith(opener[1] + " -> "):
+            return line.end()
+    return len(text)
+
+
+def _masked_literals(
+    text: str, start: int, end: int, width: int, *, grouped: bool
+) -> tuple[str, int]:
+    """Mask each adjacent Python source literal without joining lines."""
+    chunks = []
+    separator = _GROUPED if grouped else _ADJACENT
+    while True:
+        chunks.append(_NON_NEWLINE.sub(_MASK, text[start:end]))
+        gap = separator.match(text, end + width)
+        if gap is None:
+            break
+        next_start, next_end, width = _value_span(text, gap.end())
+        if not width:
+            break
+        chunks.append(text[end:next_start])
+        start, end = next_start, next_end
+    return "".join(chunks), end
 
 
 def _bare_end(text: str, match: re.Match[str], start: int, end: int) -> int:
@@ -132,7 +209,24 @@ def _bare_end(text: str, match: re.Match[str], start: int, end: int) -> int:
         )
         + 1
     )
-    if _ENV_ASSIGNMENT.fullmatch(text[line_start : match.end()]):
+    location = _SEARCH_PREFIX.match(text, line_start, match.start())
+    if location:
+        line_start = location.end()
+    if (
+        _ENV_ASSIGNMENT.fullmatch(text[line_start : match.end()])
+        or (
+            match["operator"] == ":"
+            and not match["quote"]
+            and (
+                (location and line_start == match.start())
+                or _COMPLEX_ANNOTATION.match(text, start)
+            )
+        )
+        or (
+            match["operator"] in {"=", ":="}
+            and _COMPLEX_VALUE.match(text, start)
+        )
+    ):
         tail = _NON_NEWLINE.match(text, start)
         return tail.end() if tail else start
     if match.start() > 0 and text[match.start() - 1] in "?&":
@@ -143,25 +237,104 @@ def _bare_end(text: str, match: re.Match[str], start: int, end: int) -> int:
     return end
 
 
+def _is_source_syntax(text: str, match: re.Match[str]) -> bool:
+    """Distinguish source locations and parameter types from colon values.
+
+    Quoted keys, assignment defaults, headers and bare values still go
+    through the normal masking logic. Bound the lookbehind on long lines.
+    """
+    if match["operator"] != ":" or match["quote"]:
+        return False
+    start = match.start()
+    before = text[max(0, start - 512) : start]
+    prefix = before.rsplit("\n", 1)[-1].rsplit("\r", 1)[-1]
+    if _PARAMETER_TYPE.match(text, match.end()):
+        return bool(_FUNCTION_HEADER.search(prefix))
+    if prefix.startswith(("grep: ", "rg: ", "ag: ")) and text.startswith(
+        ("Permission denied", "No such file or directory"), match.end()
+    ):
+        return True
+    # A credential-like filename must not consume the actual assignment.
+    # Both rg and grep may omit the line number before a matched line.
+    return bool(
+        (not prefix or prefix.endswith(("/", "\\")))
+        and (_SOURCE_SUFFIX.search(match["key"]) or prefix)
+        and (
+            _SOURCE_LOCATION.match(text, match.end())
+            or _ASSIGNMENT.match(text, match.end())
+        )
+    )
+
+
+def is_sensitive_name(name: str) -> bool:
+    """Identify a credential key using the same rules as retained captures.
+
+    Args:
+        name: Identifier without its assignment operator or value.
+
+    Returns:
+        True when a recognized credential word occurs at a name boundary.
+    """
+    return bool(_SECRET_NAME.search(name))
+
+
 def _mask_assignments(text: str) -> str:
     """Mask recognized values while retaining adjacent diagnostic content."""
-    parts = []
+    parts: list[str] = []
     cursor = 0
+    has_heredoc = "<<" in text
     for match in _ASSIGNMENT.finditer(text):
-        if match.start() < cursor or not _SECRET_NAME.search(match["key"]):
+        if match.start() < cursor:
+            continue
+        key = match["key"]
+        if match["operator"] in {"=", ":="}:
+            key = _CAMEL_CASE.sub("_", key)
+        if not is_sensitive_name(key):
+            continue
+        if _is_source_syntax(text, match):
             continue
         start = match.end()
         if "authorization" in match["key"].lower():
             scheme = _AUTH_SCHEME.match(text, start)
             if scheme:
                 start = scheme.end()
-        start, end, quoted = _value_span(text, start)
-        if not quoted:
+        heredoc = _HEREDOC.match(text, start) if has_heredoc else None
+        if heredoc:
+            end = _heredoc_end(text, heredoc)
+            parts.append(text[cursor:start])
+            parts.append(_NON_NEWLINE.sub(_MASK, text[start:end]))
+            cursor = end
+            continue
+        parenthesis = _PARENTHESIS.match(text, start)
+        value_start = parenthesis.end() if parenthesis else start
+        start, end, width = _value_span(text, value_start)
+        if width:
+            replacement, end = _masked_literals(
+                text, start, end, width, grouped=parenthesis is not None
+            )
+        else:
             end = _bare_end(text, match, start, end)
+            replacement = _NON_NEWLINE.sub(_MASK, text[start:end])
+        # A Terraform attribute change names only its first value. The
+        # replacement may be sensitive even when the previous value was empty.
+        transition = _TRANSITION.match(text, end) if width else None
+        if transition:
+            new_start, new_end, _ = _value_span(text, transition.end())
+            # Outline and Recall address the original physical line numbers.
+            masked = _NON_NEWLINE.sub(_MASK, text[new_start:new_end])
+            parts.extend(
+                (
+                    text[cursor:start],
+                    replacement or _MASK,
+                    text[end:new_start],
+                    masked or _MASK,
+                )
+            )
+            cursor = new_end
+            continue
         if start == end:
             continue
-        replacement = _NON_NEWLINE.sub(_MASK, text[start:end])
-        if not quoted and match["quote"] and match["operator"] == ":":
+        if not width and match["quote"] and match["operator"] == ":":
             # Keep JSON or dictionary syntax valid when the value was numeric.
             replacement = match["quote"] + _MASK + match["quote"]
         parts.append(text[cursor:start])
@@ -180,8 +353,13 @@ def sanitize(text: str) -> str:
     are unrestricted; CR/LF sequences and surrounding diagnostic lines survive.
     Unquoted environment assignment lines mask the entire remaining value,
     including spaces and punctuation; URL queries retain parameter delimiters.
+    ANSI color codes are removed before matching. Signed diff lines and
+    Terraform changes mask credentials on both sides of a change. Adjacent
+    string literals and sensitive heredocs are masked through their end.
+    Common Python, TypeScript, Go and Rust string declarations keep their
+    annotations when the following assignment can be identified.
     Truncated ordinary quoted values are masked through their line; truncated
-    triple-quoted literals and PEM blocks through the remaining input.
+    multiline literals and PEM blocks through the remaining input.
     Repeated calls produce the same result.
 
     This heuristic intentionally has no allowlist and cannot guarantee removal
@@ -194,6 +372,8 @@ def sanitize(text: str) -> str:
         Text with recognized credential values replaced by ``***``. Unrecognized
         text is unchanged; source text is never read from another location.
     """
+    # Colored diffs can interleave presentation codes and credential names.
+    text = _COLOR.sub("", text)
     text = _PRIVATE_KEY.sub(_mask_private_key, text)
     text = _mask_assignments(text)
     text = _URL_PASSWORD.sub(lambda match: match["prefix"] + _MASK + "@", text)

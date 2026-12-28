@@ -16,14 +16,38 @@ import collections
 import re
 
 from src import config
+from src import delta_redaction
 from src.processors import base
+from src.processors import critical
+from src.processors import generic
 from src.processors import utils
+
+# Match a displayed path with a suffix or a following line number. Keep drive
+# letters, embedded spaces and extensionless files such as bin/token-saver.
+_PATH = re.compile(
+    r"^((?:[A-Za-z]:[\\/])?(?:[^:]+\.\w+|[^:]+(?=:\d+:)|(?=[^:]*[\\/])[^:]+)):"
+)
+_LOCATION = re.compile(r"^(?:\d+:){1,2}")
+_DEFINITION = re.compile(
+    r"^(?:(?:export|default|public|protected|private|internal|static|abstract"
+    r"|async|override|final|pub|unsafe|open|declare)\s+)*"
+    r"(?:(?:def|class|interface|struct|enum|trait|fn|func|function|fun)\b"
+    r"|(?:const|let|var)\s+[\w$]+\s*=\s*(?:async\s+)?"
+    r"(?:function\b|(?:<[^();]+>\s*)?(?:\([^)]*\)|[\w$]+)"
+    r"\s*(?::[^{};=]+)?=>)"
+    r"|(?:async|public|private|protected|static|override)\s+"
+    r"[\w$]+(?:<[^();]+>)?\s*\([^)]*$"
+    r"|(?!(?:if|while|for|switch|catch|with)\b)"
+    r"(?:[\w.$<>\[\]]+\s+)?[\w$]+(?:<[^();]+>)?\s*"
+    r"\([^)]*\)\s*(?:\{|:[^{};]+[;{]))"
+)
 
 
 class SearchProcessor(base.Processor):
-    """Group search results and paths while retaining representative hits."""
+    """Keep likely declarations and errors before sampling other matches."""
 
     priority = 35
+    preserve_on_mismatch = True
     hook_patterns = [
         r"^(grep|rg|ag|fd|fdfind)\b",
     ]
@@ -44,8 +68,20 @@ class SearchProcessor(base.Processor):
         """
         return bool(re.match(r"\s*(?:\S*/)?(grep|rg|ag|fd|fdfind)\b", command))
 
+    def redacted_secrets(self, command: str, output: str) -> bool:
+        """Report whether recognized credentials were masked in search hits."""
+        clean = generic.ANSI_RE.sub("", output)
+        return delta_redaction.sanitize(clean) != clean
+
+    def mask_fallback(self, output: str) -> str:
+        """Mask assignments even in short or partially failed searches."""
+        return delta_redaction.sanitize(generic.ANSI_RE.sub("", output))
+
     def process(self, command: str, output: str) -> str:
-        """Compress captured output according to this processor's rules.
+        """Show likely definitions with full locations before other matches.
+
+        Recognition is line-oriented. Preserve the complete sanitized input
+        when headings separate paths from hits or JSON encodes the results.
 
         Args:
             command: Original shell command used to select output handling.
@@ -54,20 +90,22 @@ class SearchProcessor(base.Processor):
         Returns:
             Compressed text, or the input when no safe reduction is available.
         """
-        if not output or not output.strip():
+        output = self.mask_fallback(output)
+        if not output.strip():
             return output
 
         # fd/fdfind produces file listing output -- delegate to grouping
-        if re.search(r"\b(fd|fdfind)\b", command):
+        if re.match(r"\s*(?:\S*/)?(?:fd|fdfind)\b", command):
             return self._process_fd(output)
 
         lines = output.splitlines()
-        if len(lines) < 20:
+        if len(lines) < 20 or re.search(r"\s--(?:heading|json)\b", command):
             return output
 
-        # Detect format: file:line:content or file:content or just file
         by_file: dict[str, list[str]] = collections.defaultdict(list)
-        plain_matches = []
+        paths = set()
+        priority = []
+        plain = []
 
         for line in lines:
             stripped = line.strip()
@@ -78,46 +116,47 @@ class SearchProcessor(base.Processor):
             if re.match(r"^Binary file .* matches", stripped):
                 continue
 
-            # file:line:content or file:content
-            # Accept extensionless files if a line number follows
-            m = re.match(
-                r"^((?:[a-zA-Z]:)?[^\s:]+\.[a-zA-Z0-9]+):(\d+:)?(.*)$", stripped
-            )
-            if not m:
-                m = re.match(r"^((?:[a-zA-Z]:)?[^\s:]+):(\d+:)(.*)$", stripped)
-            if m:
-                filepath = m.group(1)
-                by_file[filepath].append(stripped)
+            path = _PATH.match(stripped)
+            if path:
+                paths.add(path[1])
+            content = stripped[path.end() :] if path else stripped
+            content = _LOCATION.sub("", content).lstrip()
+            if _DEFINITION.match(content) or critical.is_critical(stripped):
+                priority.append(stripped)
+            elif path:
+                by_file[path[1]].append(stripped)
             else:
-                plain_matches.append(stripped)
+                plain.append(stripped)
 
-        if not by_file and not plain_matches:
+        if not by_file and len(plain) <= 30:
             return output
 
-        total_matches = sum(len(v) for v in by_file.values()) + len(
-            plain_matches
-        )
-        total_files = len(by_file)
+        total = sum(map(len, by_file.values())) + len(plain) + len(priority)
+        header = f"{total} matches"
+        if paths:
+            unit = "file" if len(paths) == 1 else "files"
+            header += f" across {len(paths)} {unit}"
+        result = [header + ":"]
+        if priority:
+            result.extend(
+                ["Definitions and diagnostics:", *priority, "Other hits:"]
+            )
+        if len(by_file) > 30:
+            result.extend(self._process_grouped_by_dir(by_file))
+        else:
+            result.extend(self._process_grouped_by_file(by_file))
+        result.extend(plain[:25])
+        if len(plain) > 25:
+            result.append(f"... ({len(plain) - 25} more matches)")
+        return "\n".join(result)
 
-        if total_files == 0:
-            # Plain list of matches -- just truncate
-            if len(plain_matches) > 30:
-                result = plain_matches[:25]
-                result.append(f"... ({len(plain_matches) - 25} more matches)")
-                return "\n".join(result)
-            return output
-
+    def _process_grouped_by_file(
+        self, by_file: dict[str, list[str]]
+    ) -> list[str]:
+        """Sample ordinary references from the files with the most hits."""
         max_per_file = config.get("search_max_per_file")
         max_files = config.get("search_max_files")
-
-        if total_files > 30:
-            return self._process_grouped_by_dir(
-                by_file,
-                total_matches,
-                total_files,
-            )
-
-        result = [f"{total_matches} matches across {total_files} files:"]
+        result = []
 
         sorted_files = sorted(by_file.items(), key=lambda x: -len(x[1]))
         for filepath, matches in sorted_files[:max_files]:
@@ -134,20 +173,15 @@ class SearchProcessor(base.Processor):
                     result.append(display)
                 result.append(f"  ... ({count - max_per_file} more)")
             else:
-                for match_line in matches:
-                    result.append(match_line)
+                result.extend(matches)
 
-        if total_files > max_files:
-            result.append(f"... ({total_files - max_files} more files)")
-
-        return "\n".join(result)
+        if len(by_file) > max_files:
+            result.append(f"... ({len(by_file) - max_files} more files)")
+        return result
 
     def _process_grouped_by_dir(
-        self,
-        by_file: dict,
-        total_matches: int,
-        total_files: int,
-    ) -> str:
+        self, by_file: dict[str, list[str]]
+    ) -> list[str]:
         """Group search results by directory for large result sets."""
         max_per_file = config.get("search_max_per_file")
         max_files = config.get("search_max_files")
@@ -158,12 +192,7 @@ class SearchProcessor(base.Processor):
             dir_name = parts[0] if len(parts) > 1 else "."
             by_dir.setdefault(dir_name, {})[filepath] = matches
 
-        result = [
-            (
-                f"{total_matches} matches across {total_files} files in "
-                f"{len(by_dir)} directories:"
-            )
-        ]
+        result = [f"{len(by_dir)} directories:"]
 
         dirs_shown = 0
         for dir_name, files in sorted(
@@ -190,6 +219,8 @@ class SearchProcessor(base.Processor):
                             else m
                         )
                         result.append(f"    {display}")
+                    removed = len(matches) - max_per_file
+                    result.append(f"    ... ({removed} more)")
                 else:
                     for m in matches:
                         result.append(f"  {m}")
@@ -206,7 +237,7 @@ class SearchProcessor(base.Processor):
         if remaining_dirs > 0:
             result.append(f"\n... ({remaining_dirs} more directories)")
 
-        return "\n".join(result)
+        return result
 
     def _process_fd(self, output: str) -> str:
         """Compress fd/fdfind output: group by directory."""
