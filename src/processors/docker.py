@@ -17,6 +17,7 @@ import re
 
 from src import config
 from src.processors import base
+from src.processors import structured_log
 from src.processors import utils
 
 # Optional docker global options that may appear before the subcommand.
@@ -64,6 +65,19 @@ class DockerProcessor(base.Processor):
         m = _DOCKER_CMD_RE.search(command)
         return m.group(1) if m else None
 
+    def preserve_output(self, command: str, output: str) -> bool:
+        """Protect log evidence when a size gate declines the summary."""
+        return (self._get_subcmd(command) or "").endswith("logs")
+
+    def redacted_secrets(self, command: str, output: str) -> bool:
+        """Protect masked log credentials without changing other commands."""
+        logs = (self._get_subcmd(command) or "").endswith("logs")
+        return logs and structured_log.masks_credentials(output)
+
+    def mask_fallback(self, output: str) -> str:
+        """Retain complete masked logs when a threshold prevents grouping."""
+        return structured_log.mask_log(output)
+
     def process(self, command: str, output: str) -> str:
         """Compress captured output according to this processor's rules.
 
@@ -78,11 +92,11 @@ class DockerProcessor(base.Processor):
             return output
 
         subcmd = self._get_subcmd(command)
+        if subcmd and subcmd.endswith("logs"):
+            return structured_log.summarize(output, fallback=self._process_logs)
         if subcmd and subcmd.startswith("compose"):
             if "ps" in subcmd:
                 return self._process_ps(output)
-            if "logs" in subcmd:
-                return self._process_logs(output)
             if "up" in subcmd:
                 return self._process_compose_up(output)
             if "down" in subcmd:
@@ -96,8 +110,6 @@ class DockerProcessor(base.Processor):
             return self._process_ps(output)
         if subcmd == "images":
             return self._process_images(output)
-        if subcmd == "logs":
-            return self._process_logs(output)
         if subcmd in ("pull", "push"):
             return self._process_pull(output)
         if subcmd == "inspect":

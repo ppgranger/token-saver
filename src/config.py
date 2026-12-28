@@ -80,6 +80,9 @@ _DEFAULTS = {
     "delta_enabled": False,
     "delta_retention_hours": 24,
     "delta_max_runs": 100,
+    "recall_enabled": False,
+    "recall_retention_hours": 24,
+    "recall_max_runs": 100,
     "chars_per_token": 4,
     "user_processors_dir": "",
     "cargo_warning_example_count": 2,
@@ -109,7 +112,7 @@ PROJECT_CONFIG_FILE = ".token-saver.json"
 #: every ``.py`` file in that directory.  ``disabled_processors`` and
 #: ``redaction_allowlist`` don't run code, but they can silently switch off
 #: the secret-redaction safety net this same repo could then rely on you not
-#: noticing. Delta options control sensitive output retention: a cloned repo
+#: noticing. Delta and Recall control sensitive output retention: a cloned repo
 #: must not enable recording or extend retention. These options belong in
 #: trusted configuration. None has a legitimate per-project use that
 #: ``~/.token-saver/config.json`` or an env var doesn't already cover, so a
@@ -122,6 +125,9 @@ _PROJECT_FORBIDDEN_KEYS = frozenset(
         "delta_enabled",
         "delta_retention_hours",
         "delta_max_runs",
+        "recall_enabled",
+        "recall_retention_hours",
+        "recall_max_runs",
     }
 )
 
@@ -319,6 +325,8 @@ def _load_config() -> dict[str, Any]:
     for key, maximum in (
         ("delta_retention_hours", 168),
         ("delta_max_runs", 1000),
+        ("recall_retention_hours", 168),
+        ("recall_max_runs", 1000),
     ):
         if not 1 <= config[key] <= maximum:
             config[key] = _DEFAULTS[key]

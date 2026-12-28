@@ -18,6 +18,7 @@ import re
 from src import config
 from src import diagnostics
 from src.processors import base
+from src.processors import diagnostic_blocks
 
 _RUFF_LOCATION = re.compile(r"^(.+?):([1-9]\d*):([1-9]\d*): ([A-Z]+\d+) (.+)$")
 _RUFF_HEADER = re.compile(r"^([A-Z]+\d+) (.+)$")
@@ -140,6 +141,71 @@ def _ruff_snapshot(
     )
 
 
+_ESLINT_LOCATION = re.compile(r"^\s+(\d+):(\d+)\s+(error|warning)\s+(\S.*)$")
+_ESLINT_TOTALS = re.compile(
+    r"^(?:✖\s+)?(\d+) problems? \((\d+) errors?, (\d+) warnings?\)$"
+)
+
+
+def _eslint_snapshot(
+    command: str, output: str, exit_code: int | None
+) -> diagnostics.Snapshot | None:
+    """Verify stylish output by matching its path, rule and severity totals."""
+    arguments = diagnostic_blocks.node_arguments(command, "eslint")
+    if arguments is None or exit_code not in (0, 1, None):
+        return None
+    if any(
+        arg.startswith(("--fix", "--output-file", "-o")) for arg in arguments
+    ):
+        return None
+    if not output.strip() and exit_code == 0:
+        return diagnostics.Snapshot("eslint", "No diagnostics", ())
+    lines = output.splitlines(keepends=True)
+    blocks: list[diagnostic_blocks.Block] = []
+    errors = 0
+    path = ""
+    summary_index = None
+    for index, line in enumerate(lines):
+        text = line.strip()
+        totals = _ESLINT_TOTALS.fullmatch(text)
+        if totals:
+            if summary_index is not None or not blocks:
+                return None
+            counts = (len(blocks), errors, len(blocks) - errors)
+            if counts != tuple(map(int, totals.groups())):
+                return None
+            summary_index = index
+            continue
+        location = _ESLINT_LOCATION.fullmatch(line.rstrip())
+        if location:
+            if not path or summary_index is not None:
+                return None
+            row, column, severity, description = location.groups()
+            message, _, rule = description.rstrip().rpartition("  ")
+            if not message or not re.fullmatch(r"\S+", rule):
+                return None
+            errors += int(severity == "error")
+            blocks.append(
+                diagnostic_blocks.Block(
+                    index,
+                    index + 1,
+                    f"{path}:{row}:{column}:{rule}",
+                    f"{severity} {message.rstrip()[:80]}",
+                )
+            )
+        elif text and not line[0].isspace():
+            path = text
+    if summary_index is None or (errors and exit_code == 0):
+        return None
+    return diagnostic_blocks.snapshot(
+        "eslint",
+        lines,
+        blocks,
+        summary=lines[summary_index].strip(),
+        summary_index=summary_index,
+    )
+
+
 class LintOutputProcessor(base.Processor):
     """Group lint violations by rule while retaining example locations."""
 
@@ -171,10 +237,10 @@ class LintOutputProcessor(base.Processor):
     def diagnostics(
         self, command: str, output: str, *, exit_code: int | None = None
     ) -> diagnostics.Snapshot | None:
-        """Describe complete Ruff check results in supported text formats.
+        """Describe complete Ruff or ESLint results in supported text formats.
 
         Args:
-            command: Simple, non-mutating Ruff check invocation.
+            command: Simple, non-mutating lint invocation.
             output: Complete, already-sanitized captured output.
             exit_code: Actual command status, if known.
 
@@ -182,7 +248,9 @@ class LintOutputProcessor(base.Processor):
             A snapshot preserving full details and unrelated text, or None
             when the format, count, identities, or completion is uncertain.
         """
-        return _ruff_snapshot(command, output, exit_code)
+        return _ruff_snapshot(command, output, exit_code) or _eslint_snapshot(
+            command, output, exit_code
+        )
 
     def can_handle(self, command: str) -> bool:
         """Return whether this processor supports the supplied command.

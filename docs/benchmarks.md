@@ -7,7 +7,7 @@ nav_order: 3
 
 # Token-Saver Compression Benchmarks
 
-Version: **3.0.1** · Baselines last updated: **2026-08-02** · Source: [`tests/compression_baselines.json`](https://github.com/ppgranger/token-saver/blob/main/tests/compression_baselines.json)
+Version: **4.0.0** · Baselines last updated: **2026-08-02** · Source: [`tests/compression_baselines.json`](https://github.com/ppgranger/token-saver/blob/main/tests/compression_baselines.json)
 
 These are not marketing estimates. Every row below is a fixed baseline
 checked into the repository and enforced by
@@ -96,3 +96,25 @@ for how that's enforced across all 36 processors.
   competing approaches (LLM summarization, blind truncation, caching).
 - [Processor reference](processors/index.md) — per-tool documentation of what each
   processor keeps and drops.
+
+## Cost of one follow-up read
+
+A separate [Context Recall](context.md) scenario generates 24 unified Git
+patches with 50 removals and 50 additions each. At four characters per
+estimated token, the input is 8,918 tokens and ordinary compression returns
+4,627. With `--remember --budget 600`, the file summary takes 129 tokens
+and reading the first file with `show ID --file src/api0.py` takes 371.
+That is 500 estimated tokens for this particular two-step read.
+
+Counting the identifier on stderr adds 12 estimated tokens, bringing the
+one-file total to 512. Opening files in fixture order costs 4,595 tokens
+through the twelfth file and 4,967 through the thirteenth. At that point,
+the ordinary summary is cheaper. Reading all 24 separately costs 9,059.
+Each output stream is rounded up separately. These estimates exclude
+requests and protocol overhead. This example is separate from the 22
+processor baselines.
+The test checks the combined budget and byte-for-byte patch retrieval.
+
+```bash
+python3 -m pytest -q tests/test_recall.py -k progressive_budget
+```

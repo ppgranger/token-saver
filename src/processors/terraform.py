@@ -14,12 +14,114 @@
 
 import re
 
+from src import diagnostics
 from src.processors import base
+from src.processors import diagnostic_blocks
 
 _TF_CMD_RE = re.compile(
     r"\b(terraform|tofu)\s+(plan|apply|destroy|init|output|validate|fmt|"
     r"state\s+(?:list|show))\b"
 )
+
+
+_RESOURCE = re.compile(
+    r"^\s*# (\S+) (will be created|will be destroyed|will be updated in-place|"
+    r"must be replaced|will be replaced)$"
+)
+_PLAN = re.compile(r"Plan: (\d+) to add, (\d+) to change, (\d+) to destroy\.")
+
+
+def _plan_snapshot(
+    lines: list[str], exit_code: int | None, detailed: bool
+) -> diagnostics.Snapshot | None:
+    """Reconcile complete resource blocks with Terraform's action totals."""
+    blocks = []
+    added = changed = destroyed = 0
+    summary_index = None
+    index = 0
+    while index < len(lines):
+        text = lines[index].rstrip("\r\n")
+        totals = _PLAN.fullmatch(text)
+        if totals or text.startswith("No changes."):
+            expected = tuple(map(int, totals.groups())) if totals else (0, 0, 0)
+            if (
+                summary_index is not None
+                or (added, changed, destroyed) != expected
+            ):
+                return None
+            summary_index = index
+        resource = _RESOURCE.fullmatch(text)
+        if not resource:
+            index += 1
+            continue
+        if summary_index is not None:
+            return None
+        path, action = resource.groups()
+        added += int(action.endswith(("created", "replaced")))
+        changed += int(action.endswith("in-place"))
+        destroyed += int(action.endswith(("destroyed", "replaced")))
+        stop = index + 1
+        while stop < len(lines) and lines[stop].strip().startswith("#"):
+            stop += 1
+        if stop == len(lines) or not re.match(
+            r'^\s*[-+~/]+\s+resource "[^"]+" "[^"]+" \{', lines[stop]
+        ):
+            return None
+        indent = lines[stop].index("resource")
+        stop += 1
+        while stop < len(lines) and lines[stop].rstrip() != " " * indent + "}":
+            stop += 1
+        if stop == len(lines):
+            return None
+        blocks.append(diagnostic_blocks.Block(index, stop + 1, path, action))
+        index = stop + 1
+    if summary_index is None:
+        return None
+    if exit_code is not None and exit_code != (2 if detailed and blocks else 0):
+        return None
+    return diagnostic_blocks.snapshot(
+        "terraform",
+        lines,
+        blocks,
+        summary=lines[summary_index].strip(),
+        summary_index=summary_index,
+    )
+
+
+def _terraform_errors(lines: list[str]) -> diagnostics.Snapshot | None:
+    """Require a source location for each boxed or plain text failure."""
+    blocks = []
+    for index, line in enumerate(lines):
+        header = re.match(r"^(│ )?Error: (.+)", line)
+        if not header:
+            continue
+        stop = index + 1
+        location = ""
+        while stop < len(lines):
+            text = lines[stop]
+            if text.startswith(("Error:", "Warning:", "╷", "╵")):
+                break
+            match = re.match(r"^(?:│ )?\s*on (.+) line (\d+)\b", text)
+            if match and not location:
+                location = f"{match[1]}:{match[2]}"
+            stop += 1
+        if not location:
+            return None
+        start = index
+        if header[1]:
+            if stop == len(lines) or not lines[stop].startswith("╵"):
+                return None
+            stop += 1
+            if index and lines[index - 1].startswith("╷"):
+                start -= 1
+        blocks.append(
+            diagnostic_blocks.Block(start, stop, location, header[2].strip())
+        )
+    if not blocks:
+        return None
+    return diagnostic_blocks.snapshot(
+        "terraform", lines, blocks, summary=f"{len(blocks)} error(s)"
+    )
 
 
 class TerraformProcessor(base.Processor):
@@ -38,6 +140,35 @@ class TerraformProcessor(base.Processor):
     def name(self) -> str:
         """The stable name used for processor routing and savings tracking."""
         return "terraform"
+
+    def diagnostics(
+        self, command: str, output: str, *, exit_code: int | None = None
+    ) -> diagnostics.Snapshot | None:
+        """Parse local observations from Terraform or OpenTofu text reports.
+
+        Args:
+            command: Direct plan or validate invocation.
+            output: Complete sanitized output.
+            exit_code: Process status, including 2 for a detailed plan.
+
+        Returns:
+            A resource inventory or located failures, or None when uncertain.
+        """
+        args = diagnostics.command_arguments(command, ("terraform", "tofu"))
+        if not args or args[0] not in ("plan", "validate") or "-json" in args:
+            return None
+        lines = output.splitlines(keepends=True)
+        if re.search(r"(?m)^(?:│ )?Error:", output):
+            return _terraform_errors(lines) if exit_code in (1, None) else None
+        if args[0] == "plan":
+            return _plan_snapshot(
+                lines, exit_code, "-detailed-exitcode" in args
+            )
+        if exit_code in (0, None) and output.strip().startswith("Success! "):
+            return diagnostic_blocks.snapshot(
+                "terraform", lines, [], summary="Configuration validated"
+            )
+        return None
 
     def can_handle(self, command: str) -> bool:
         """Return whether this processor supports the supplied command.

@@ -162,6 +162,23 @@ class EnvProcessor(base.Processor):
         """
         return bool(re.match(r"^\s*(env|printenv|set)\s*$", command))
 
+    def mask_fallback(self, output: str) -> str:
+        """Mask environment assignments without sampling diagnostic lines."""
+        allowlist = _redaction_allowlist()
+        safe_lines = []
+        for line in output.splitlines(keepends=True):
+            key, separator, _ = line.partition("=")
+            if (
+                separator
+                and key.strip().upper() not in allowlist
+                and _SENSITIVE_PATTERNS.search(key)
+            ):
+                ending = line[len(line.rstrip("\r\n")) :]
+                safe_lines.append(f"{key}=***{ending}")
+            else:
+                safe_lines.append(line)
+        return "".join(safe_lines)
+
     def process(self, command: str, output: str) -> str:
         """Compress captured output according to this processor's rules.
 
@@ -184,19 +201,7 @@ class EnvProcessor(base.Processor):
             # Short output needs no summarization, but still needs redaction.
             # Preserve every other line and its ending, including system vars
             # and diagnostics that the long-output summary would omit.
-            safe_lines = []
-            for line in output.splitlines(keepends=True):
-                key, separator, _ = line.partition("=")
-                if (
-                    separator
-                    and key.strip().upper() not in allowlist
-                    and _SENSITIVE_PATTERNS.search(key)
-                ):
-                    ending = line[len(line.rstrip("\r\n")) :]
-                    safe_lines.append(f"{key}=***{ending}")
-                else:
-                    safe_lines.append(line)
-            return "".join(safe_lines)
+            return self.mask_fallback(output)
 
         system_count = 0
         app_vars = []

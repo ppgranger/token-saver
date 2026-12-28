@@ -12,11 +12,12 @@ Token-Saver compresses the terminal output your AI coding assistant reads —
 leave more room for the code, instructions, and next decision. Compression runs
 locally, without another model call or an output upload.
 
-**New in v3: [Delta](#delta-changes-between-runs).** Run your tests,
-edit, run again: see which failures are new, changed, or unchanged. Fresh
-diagnostics keep their full details; repeated ones can become a short inventory,
-with details available on demand. Delta is an experimental, opt-in feature in
-3.0.0 for supported pytest and Ruff commands in Claude Code.
+**New in v4** — find definitions among hundreds of references, group repeated
+Cloud Run errors by status and trace, and explore code in six languages.
+Use [Context Recall](docs/context.md) to start with a short diff, open one
+hunk and check whether a failing test points to an edited line. Share saved
+evidence with a local assistant via read-only MCP. [Delta](#delta-changes-between-runs)
+compares six more tool families. Both storage features are opt-in.
 
 **36 specialized processors** cover git, pytest, jest, cargo, go, docker,
 kubernetes, terraform, pulumi, helm, ansible, aws, gcloud, and more. Their rules
@@ -31,7 +32,7 @@ already concise or unsupported output may stay unchanged.
 **Why developers use Token-Saver:**
 
 - 💸 **Less output to process** — many benchmark scenarios save 60-99% of estimated output tokens; billing impact depends on your usage and provider.
-- 🔁 **See what changed** — opt-in Delta compares repeated pytest/Ruff runs and keeps retained details one command away.
+- 🔁 **See what changed** — opt-in Delta compares repeated tests, diagnostics, infrastructure plans and Git changes and keeps retained details one command away.
 - 🪟 **Bigger effective context** — fit more real work into the same context window.
 - 🎯 **Tested preservation** — failure fixtures check important diagnostics; add quality contracts for your own workflows.
 - 🔌 **Install once, forget it** — works automatically in the background, no prompts to change.
@@ -53,6 +54,7 @@ already concise or unsupported output may stay unchanged.
 - [Codex setup](docs/codex.md)
 - [Optional Markdown workflow](docs/markdown-workflow.md)
 - [CLI Reference](#cli-reference)
+- [Context Recall and Code Outline](#context-recall-and-code-outline)
 - [Delta: Changes Between Runs](#delta-changes-between-runs)
 - [Compression Quality Gates](#compression-quality-gates)
 - [Processors](#processors)
@@ -521,6 +523,21 @@ After installation the `token-saver` command is available. If `~/.local/bin` is 
 | `token-saver compress '<cmd>' --format json` | Compressed output plus measurements and budget verdict |
 | `token-saver replay quality.json` | Check captured fixtures against preservation and budget contracts |
 | `token-saver replay quality.json --format json` | Content-free quality report for CI |
+| `token-saver compress 'rg -n login' --preserve 'def login' --remember` | Verify a literal survived and retain a masked capture for follow-up |
+| `token-saver compress 'git diff' --budget 600 --remember` | Start with a file summary for a supported patch and retain the masked diff |
+| `token-saver compress 'rg login' --session fix` | Save in a named session and reference eligible identical results |
+| `token-saver show ID --trace tr-502` | Select log records with this trace or request ID |
+| `token-saver show ID --symbol Client.login` | Read a symbol from a saved outline |
+| `token-saver changes DIFF_ID TEST_ID --source CODE_ID` | Match captured diagnostic locations to added lines and symbols |
+| `token-saver mcp --session fix` | Serve selected captures to an MCP client over stdio |
+| `token-saver show ID` | Read the saved preview without re-executing the command |
+| `token-saver show ID --file src/auth.py --lines 120:180` | Select search hits or a unified diff by exact path and inclusive line range |
+| `token-saver show ID --lines 10:15` | Read rows 10 through 15 of the masked capture |
+| `token-saver show ID --full` | Read the complete masked capture |
+| `token-saver recall clear` | Delete Recall history independently of Delta |
+| `token-saver outline src/auth.py --remember` | List Python imports and qualified signatures, saving a masked copy |
+| `token-saver outline src/auth.py --symbol Client.login` | Read a single definition including decorators |
+| `token-saver outline src/auth.py --lines 12:24` | Read a specific source range |
 | `token-saver delta show RUN` | Read a retained, sanitized Delta snapshot without rerunning its command |
 | `token-saver delta show RUN --diagnostic EXACT_ID` | Read full details for one diagnostic in that snapshot |
 | `token-saver delta clear` | Delete all retained Delta snapshots and reset comparisons |
@@ -551,12 +568,47 @@ pytest > /tmp/out.txt 2>&1
 token-saver benchmark 'pytest' --stdin --show-removed < /tmp/out.txt
 ```
 
+## Context Recall and Code Outline
+
+Try this from a checkout. The first command shows the structure of the engine.
+The second reads one method. Neither executes the source.
+
+```bash
+python3 bin/token-saver outline src/engine.py
+python3 bin/token-saver outline src/engine.py --symbol CompressionEngine.compress
+rg -n --no-heading 'compress' src | python3 bin/token-saver compress 'rg -n compress src' --remember
+```
+
+Use the Context ID printed on stderr with `token-saver show ID --file src/engine.py`.
+Outlines support Python, JavaScript, TypeScript, Go, Java and Rust. Python
+uses its syntax tree. The other five use language-specific lexical rules.
+
+To explore a large diff, replace `ID` with the returned identifier and
+`src/engine.py` with a path listed in the preview.
+
+```bash
+git diff --no-color | token-saver compress 'git diff' --remember --budget 600
+token-saver show ID --file src/engine.py
+token-saver show ID --file src/engine.py --lines 120:180
+```
+
+`--budget` is a soft target. Known command failures skip further sampling.
+Use `--max-tokens` to return a failed check on an overrun.
+
+In JSON mode, `compress --remember` includes `context_id` in its report.
+`show` only filters what the command actually returned. Use `outline` to
+inspect a file on disk. `--preserve TEXT` can be repeated to check that each
+literal occurs in both the input and the result. A failed check exits with
+status 1 and leaves the output intact, including any redactions.
+
+Automatic wrapper capture is disabled by default. See the [context guide](docs/context.md)
+for opt-in settings, privacy limits and examples.
+
 ## Delta: Changes Between Runs
 
-**New in 3.0.0: spend context on the next change.** Delta is experimental and
-disabled by default.
-Delta compares consecutive `pytest` and `ruff check` results in Claude Code so
-the agent can see what changed after an edit. Commands still execute normally.
+Delta is experimental and disabled by default. The Claude wrapper compares
+supported text output from pytest, Ruff, Jest, Vitest, ESLint, TypeScript,
+Terraform/OpenTofu and Git. Commands still execute normally.
 New or changed diagnostics retain their full details; unchanged diagnostics keep
 their identity and summary, with a command to retrieve the details locally.
 
@@ -678,7 +730,7 @@ processor is in [`docs/processors/`](docs/processors/).
 | 26 | **Syslog** | 42 | journalctl, dmesg (head/tail with error extraction) | [syslog.md](docs/processors/syslog.md) |
 | 27 | **SSH/SCP** | 43 | non-interactive ssh, scp (remote command output compression) | [ssh.md](docs/processors/ssh.md) |
 | 28 | **JQ/YQ** | 44 | jq, yq (large JSON/YAML output compaction) | [jq_yq.md](docs/processors/jq_yq.md) |
-| 29 | **Structured Log** | 45 | stern, kubetail (JSON Lines grouping by level) | [structured_log.md](docs/processors/structured_log.md) |
+| 29 | **Structured Log** | 45 | stern, kubetail, gcloud log reads (incidents, periods and traces) | [structured_log.md](docs/processors/structured_log.md) |
 | 30 | **Pulumi** | 46 | pulumi up, preview, destroy, refresh | [pulumi.md](docs/processors/pulumi.md) |
 | 31 | **CDKTF** | 47 | cdktf deploy, diff, destroy, synth | [cdktf.md](docs/processors/cdktf.md) |
 | 32 | **Nix** | 48 | nix build/develop/eval/run, nix-build, nix-shell | [nix.md](docs/processors/nix.md) |
@@ -746,8 +798,7 @@ Project settings are merged with global settings. Token-Saver walks up parent di
 
 **Security note:** project files cannot set `user_processors_dir` (loads Python
 code), `disabled_processors` or `redaction_allowlist` (can weaken redaction), or
-`delta_enabled`, `delta_retention_hours`, and `delta_max_runs` (control local
-output retention). Set these only in global `~/.token-saver/config.json` or via
+the `delta_*` and `recall_*` settings that control local output retention. Set these only in global `~/.token-saver/config.json` or via
 `TOKEN_SAVER_*` environment variables. A project file that sets them has those
 keys dropped with a debug-log line, not coerced. Cloning a repository cannot
 opt you into retaining its command output.
@@ -786,8 +837,8 @@ they drift apart.
 | `file_log_context_lines` | `2` | Context lines around errors in log files |
 | `file_csv_head_rows` | `3` | Data rows kept from start of CSV files |
 | `file_csv_tail_rows` | `2` | Data rows kept from end of CSV files |
-| `search_max_per_file` | `3` | Max match lines shown per file |
-| `search_max_files` | `15` | Max files shown in search results |
+| `search_max_per_file` | `3` | Sampled references per file, excluding protected declarations and diagnostics |
+| `search_max_files` | `15` | Max files or directories for sampled search references |
 | `kubectl_keep_head` | `5` | Lines kept from start of kubectl logs |
 | `kubectl_keep_tail` | `10` | Lines kept from end of kubectl logs |
 | `docker_log_keep_head` | `5` | Lines kept from start of docker logs |
@@ -810,6 +861,9 @@ they drift apart.
 | `delta_enabled` | `false` | Experimental repeated-run diagnostics and local output retention — **global config / env var only, not project config** |
 | `delta_retention_hours` | `24` | Delta snapshot lifetime in hours, from 1 to 168 — **global config / env var only, not project config** |
 | `delta_max_runs` | `100` | Maximum retained Delta snapshots across all scopes, from 1 to 1000 — **global config / env var only, not project config** |
+| `recall_enabled` | `false` | Automatically retain eligible shortened wrapper outputs — **global config / env var only, not project config** |
+| `recall_retention_hours` | `24` | Recall lifetime in hours, from 1 to 168 — **global config / env var only, not project config** |
+| `recall_max_runs` | `100` | Maximum Recall snapshots, from 1 to 1000 — **global config / env var only, not project config** |
 
 Parameters marked **global config / env var only** cannot be set from a
 project-level `.token-saver.json` — see the security note in
@@ -997,13 +1051,17 @@ cannot detect every secret. Disable `delta_enabled` to stop new captures and run
 `token-saver delta clear` to remove retained snapshots. Deletion does not promise
 secure erasure from filesystem snapshots or backups.
 
+[Context Recall](docs/context.md) stores masked previews and full captures
+in its own private database with `--remember`, `--session NAME` or automatic
+wrapper capture. Use `token-saver recall clear` to delete these separately.
+
 ### How the hook is hardened
 
 - **No shell injection**: commands are passed through `shlex.quote()` when rewriting
 - **Syntax-checked rewrites**: the rewritten command is validated with `sh -n -c` before it runs; an invalid rewrite falls back to the original command
 - **Fail-open**: if the hook fails (Python error, missing file, timeout), the original command executes normally. A broken Token-Saver costs you savings, not a working shell.
 - **Secret redaction**: the `env` processor automatically redacts values of variables matching `*KEY*`, `*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*CREDENTIAL*` patterns, preventing accidental leakage into AI context windows — and a redacted result is never discarded in favor of the raw one by the compression-ratio gate
-- **Untrusted project config**: processor-loading, redaction, and Delta retention settings listed as global-only above are ignored in a repo-local `.token-saver.json`
+- **Untrusted project config**: processor-loading, redaction, Delta and Recall retention settings listed as global-only above are ignored in a repo-local `.token-saver.json`
 - **Signal forwarding**: the wrapper propagates SIGINT/SIGTERM to the child process
 - **Exclusions**: commands with complex pipes, redirections, `sudo`, editors, `ssh`, unquoted newlines, background `&`, or shell-construct fragments (`for`, `while`, `if`, `case`) are never intercepted
 - **Safe trailing pipes**: simple trailing pipes (`| head`, `| tail`, `| wc`, `| grep`, `| sort`, `| uniq`, `| cut`) are allowed
@@ -1098,8 +1156,8 @@ though source code files pass through unchanged by design.
 
 **Can a repository I clone attack me through `.token-saver.json`?**
 Project configuration cannot load processors through `user_processors_dir`,
-change `disabled_processors` or `redaction_allowlist`, or enable or adjust Delta
-retention through `delta_enabled`, `delta_retention_hours`, or `delta_max_runs`.
+change `disabled_processors` or `redaction_allowlist`, or enable or adjust
+Delta and Recall retention through `delta_*` and `recall_*` settings.
 Those settings require global configuration or environment variables. Other
 project settings still affect compression behavior; review them when needed.
 
@@ -1172,7 +1230,7 @@ python3 scripts/wrap.py --dry-run 'git status'
 - Long diff compression truncates per-hunk, not per-file: a diff with many small hunks is not reduced
 - The generic processor only deduplicates **consecutive identical lines**, not similar lines
 - Token counts in stats are estimated from a chars-per-token ratio, not a real tokenizer
-- Experimental Delta covers supported single pytest/Ruff commands in Claude Code; it needs an explicit host session and an unchanged command to compare runs
+- Experimental Delta covers [selected formats](docs/delta.md) in Claude Code and needs an explicit host session and an unchanged command to compare runs
 - Delta retains local output when enabled; fresh diagnostics and detail retrieval can outweigh repeated-run savings
 - Antigravity CLI: the deny/reason mechanism may have side effects if other plugins use the same hook
 

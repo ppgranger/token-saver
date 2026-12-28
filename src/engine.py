@@ -320,6 +320,20 @@ class CompressionEngine:
         min_len = self._settings.get("min_input_length")
         min_ratio = self._settings.get("min_compression_ratio")
 
+        # A failed command or a short capture may bypass the processor that
+        # owns the masking rules. Never treat that bypass as safe to persist.
+        if len(output) < min_len or exit_code:
+            owner = self._select(command, None)
+            if (
+                owner is not None
+                and (len(output) < min_len or not owner.handles_failure)
+                and owner.redacted_secrets(command, output)
+            ):
+                masked = owner.mask_fallback(output)
+                self.last_event["redacted"] = True
+                if masked is None:
+                    return output, "none", False
+                return masked, owner.name, masked != output
         if len(output) < min_len:
             return output, "none", False
 
@@ -436,7 +450,9 @@ class CompressionEngine:
         # per the guard above — so there is no risk of generic seeing
         # unredacted `output` here.
         mismatch = processor is not self._generic
-        if processor is not self._generic:
+        # A generic head/tail fallback could discard the very evidence the
+        # specialized summary was protecting. Redactions already won above.
+        if mismatch and not processor.preserve_output(command, output):
             generic_compressed = self._call_process(
                 self._generic, command, output, exit_code
             )

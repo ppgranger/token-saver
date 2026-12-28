@@ -13,6 +13,7 @@
 """Storage boundaries for redacted, opt-in Delta history."""
 
 import concurrent.futures
+import contextlib
 import json
 import os
 import re
@@ -164,12 +165,18 @@ def test_corrupt_database_is_not_recreated(tmp_path):
 
 def test_unrecognized_schema_is_not_replaced(tmp_path):
     database = tmp_path / "snapshots.sqlite3"
-    with sqlite3.connect(database) as connection:
+    with (
+        contextlib.closing(sqlite3.connect(database)) as connection,
+        connection,
+    ):
         connection.execute("CREATE TABLE unrelated (value TEXT)")
         connection.execute("INSERT INTO unrelated VALUES ('preserve')")
     with pytest.raises(ValueError, match="Unrecognized"):
         delta_store.Store(str(tmp_path))
-    with sqlite3.connect(database) as connection:
+    with (
+        contextlib.closing(sqlite3.connect(database)) as connection,
+        connection,
+    ):
         assert connection.execute("SELECT value FROM unrelated").fetchone() == (
             "preserve",
         )
@@ -183,7 +190,11 @@ def test_invalid_payload_is_reported_without_deleting_record(
 ):
     with delta_store.Store(str(tmp_path)) as store:
         run_id = store.save("scope", {"summary": "valid"})
-        with sqlite3.connect(tmp_path / "snapshots.sqlite3") as connection:
+        database = tmp_path / "snapshots.sqlite3"
+        with (
+            contextlib.closing(sqlite3.connect(database)) as connection,
+            connection,
+        ):
             connection.execute(
                 "UPDATE snapshots SET payload = ?", (corrupt_payload,)
             )

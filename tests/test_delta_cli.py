@@ -13,6 +13,7 @@
 """Public retrieval behavior with real private, temporary snapshot storage."""
 
 import argparse
+import contextlib
 import sqlite3
 
 import pytest
@@ -91,7 +92,10 @@ def test_retrieval_masks_recognized_secrets_in_legacy_stored_content(
     saved_snapshot, tmp_path, capsys
 ):
     database = tmp_path / "delta" / "snapshots.sqlite3"
-    with sqlite3.connect(database) as connection:
+    with (
+        contextlib.closing(sqlite3.connect(database)) as connection,
+        connection,
+    ):
         connection.execute(
             "UPDATE snapshots SET payload = replace(payload, ?, ?)",
             ("first assertion details", "API_TOKEN=synthetic-private-value"),
@@ -125,7 +129,10 @@ def test_deeply_nested_record_is_rejected_without_a_traceback(
     # reach schema validation. Both paths must produce the same safe error.
     nested = '{"private":' + "[" * 10000 + "0" + "]" * 10000 + "}"
     database = tmp_path / "delta" / "snapshots.sqlite3"
-    with sqlite3.connect(database) as connection:
+    with (
+        contextlib.closing(sqlite3.connect(database)) as connection,
+        connection,
+    ):
         connection.execute("UPDATE snapshots SET payload = ?", (nested,))
     with pytest.raises(SystemExit) as failure:
         _run("show", saved_snapshot)

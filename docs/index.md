@@ -16,11 +16,11 @@ before it reaches the model. 36 specialized processors reduce progress logs and
 boilerplate, with failure fixtures and configurable quality contracts checking
 important diagnostics.
 
-**Version 3.0.0 adds [Delta](delta.md): see what changed after the last edit.**
-Repeated pytest and Ruff failures can become a concise inventory; new and changed
-diagnostics keep their full details, and retained details can be retrieved on
-demand. Delta is experimental, opt-in, and supports selected commands through
-Claude Code.
+**Version 4** prioritizes definitions in [search results](processors/search.md)
+and groups [log incidents](processors/structured_log.md) with their HTTP statuses
+and traces. Explore a Python file by signature or symbol, or use
+[Context Recall](context.md) to retrieve omitted lines from a saved capture.
+Opt-in [Delta](delta.md) covers tests, lint, TypeScript, Terraform and Git.
 
 Compression runs locally with no LLM calls or output uploads. With the same
 configuration, ordinary compression gives the same output for the same input.
@@ -68,6 +68,7 @@ for manual installation, Antigravity CLI setup, and upgrading from v1.x.
 ## Documentation
 
 - [Codex setup](codex.md) — opt-in shell wrapper and project instructions.
+- [Context Recall and Code Outline](context.md) — explore six languages, reopen diffs or traces, and connect diagnostics to edits.
 - [Optional Markdown workflow](markdown-workflow.md) — evaluate named section reads with Texio alongside normal targeted reads.
 - [Delta: changes between runs](delta.md) — activation, diagnostic states, retained details, and reproducible benchmarks.
 - [Compression quality gates](quality-gates.md) — compress saved logs and check budgets and required diagnostics before adopting new rules.
